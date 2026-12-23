@@ -1,0 +1,926 @@
+'use strict';
+/*
+ * Klunker authoritative multiplayer server (fresh build).
+ * Plain Node >= 20, ZERO external dependencies.
+ * Hand-rolled WebSocket RFC 6455: HTTP upgrade, frame encode/decode,
+ * ping/pong, fragmentation, 16/64-bit lengths, masking.
+ * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
+ *
+ * Protocol (EXACT):
+ *   client -> server {t:'join',name}
+ *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
+ *             {t:'ping',ts}
+ *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
+ *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch}],
+ *              events:[{k:'hit',by,target,dmg,head},{k:'kill',by,target,wpn,head},
+ *                      {k:'spawn',id},{k:'respawn',id}]}
+ *             {t:'pong',ts}
+ *
+ * Authority: inputs-only. The server NEVER reads client-sent position,
+ * velocity or hp fields; all simulation state is server-owned.
+ */
+const http = require('node:http');
+const crypto = require('node:crypto');
+const MAP = require('./maps.js');
+
+// ---------- constants (spec-exact) ----------
+const PORT = (() => { const p = parseInt(process.env.PORT || '8080', 10); return Number.isFinite(p) && p > 0 ? p : 8080; })();
+const TICK_HZ = 30;
+const STEP = 1 / TICK_HZ;          // fixed-step dt (s)
+const WALK_SPEED = 7.2;            // u/s
+const GROUND_FRICTION = 10;        // exp decay 10/s on ground
+const AIR_ACCEL = 2.2;
+const GROUND_ACCEL = 10;
+const GRAVITY = -22;
+const JUMP_VEL = 8.2;
+const SLIDE_MULT = 1.35;           // slide burst multiplier at speed > 5
+const SLIDE_MIN_SPEED = 5;
+const SLIDE_TIME = 0.75;           // s the burst decays over
+const PLAYER_R = 0.45;
+const PLAYER_H = 1.8;
+const EYE_H = 1.62;
+const HEAD_TOP = 0.3;              // top 0.3 of the AABB is the head zone
+const MAX_PLAYERS = 16;
+const BOT_TARGET = 8;              // bots fill to 8 total players
+const RESPAWN_DELAY = 2;           // s
+const HISTORY_SECS = 1.0;          // lag-compensation history kept per player
+const BROADCAST_HZ = 20;
+const MAX_PAYLOAD = 1024 * 1024;
+const MAX_RANGE = 250;
+
+const WEAPONS = {
+  rifle:   { dmg: 26,  rof: 10,   auto: true,  spread: 0.011, pellets: 1 },
+  smg:     { dmg: 15,  rof: 15,   auto: true,  spread: 0.022, pellets: 1 },
+  shotgun: { dmg: 11,  rof: 1.25, auto: true,  spread: 0.045, pellets: 8 },
+  sniper:  { dmg: 100, rof: 0.85, auto: false, spread: 0.0015, pellets: 1 }, // semi, no pierce
+  pistol:  { dmg: 25,  rof: 5,    auto: true,  spread: 0.008, pellets: 1 }, // legacy alias (tests)
+};
+// Client sends numeric wpn 0..3 = rifle/smg/shotgun/sniper; state echoes numeric.
+const WPN_BY_NUM = { 0: 'rifle', 1: 'smg', 2: 'shotgun', 3: 'sniper' };
+const WPN_TO_NUM = { rifle: 0, smg: 1, shotgun: 2, sniper: 3, pistol: 0 };
+const BOT_NAMES = ['Viper', 'Ghost', 'Juno', 'Koda', 'Rune', 'Sable', 'Onyx', 'Echo', 'Pixel', 'Rogue', 'Nova', 'Talon', 'Wraith', 'Dash', 'Mira'];
+
+// Precomputed collision AABBs (center+size boxes from maps.js).
+const BOXES = MAP.boxes.map(b => ({
+  minX: b.x - b.sx / 2, maxX: b.x + b.sx / 2,
+  minY: b.y - b.sy / 2, maxY: b.y + b.sy / 2,
+  minZ: b.z - b.sz / 2, maxZ: b.z + b.sz / 2,
+}));
+const WELCOME_MAP = { name: MAP.name, boxes: MAP.boxes, spawns: MAP.spawns };
+
+// ---------- small helpers ----------
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const isNum = v => typeof v === 'number' && Number.isFinite(v);
+const r3 = v => Math.round(v * 1000) / 1000;
+function normalizeWpn(w, fallback) {
+  if (typeof w === 'number' && WPN_BY_NUM[w]) return WPN_BY_NUM[w];
+  if (typeof w === 'string') {
+    const s = w.toLowerCase();
+    if (WEAPONS[s]) return s;
+    if (WPN_BY_NUM[s]) return WPN_BY_NUM[s];
+  }
+  return fallback || 'rifle';
+}
+
+// ---------- game state ----------
+let nextId = 1;
+let tickCount = 0;
+let simTime = Date.now() / 1000;
+let nextBroadcastAt = simTime + 1 / BROADCAST_HZ;
+let pendingEvents = [];
+const players = new Map(); // id -> player (humans + bots, <= MAX_PLAYERS rows)
+const conns = new Set();   // all live WS connections (incl. spectators)
+
+function overlaps(p, b) {
+  return p.pos.x - PLAYER_R < b.maxX && p.pos.x + PLAYER_R > b.minX &&
+         p.pos.y < b.maxY && p.pos.y + PLAYER_H > b.minY &&
+         p.pos.z - PLAYER_R < b.maxZ && p.pos.z + PLAYER_R > b.minZ;
+}
+
+function chooseSpawn(self) {
+  const foes = [];
+  for (const q of players.values()) {
+    if (q !== self && !q.dead) foes.push(q.pos);
+  }
+  let best = MAP.spawns[0], bestScore = -Infinity;
+  for (const s of MAP.spawns) {
+    let score = Infinity;
+    for (const f of foes) {
+      const d = (s.x - f.x) ** 2 + (s.z - f.z) ** 2;
+      if (d < score) score = d;
+    }
+    if (foes.length === 0) score = Math.random();
+    score += Math.random() * 4; // tie-break jitter
+    if (score > bestScore) { bestScore = score; best = s; }
+  }
+  return best;
+}
+
+function resetHistory(p) {
+  p.history = [{ t: simTime, x: p.pos.x, y: p.pos.y, z: p.pos.z }];
+}
+
+function spawnPlayer(p) {
+  const s = chooseSpawn(p);
+  p.pos.x = s.x; p.pos.y = s.y; p.pos.z = s.z;
+  p.vel.x = 0; p.vel.y = 0; p.vel.z = 0;
+  p.yaw = Math.atan2(-(0 - s.x), -(0 - s.z)); // face map center
+  p.pitch = 0;
+  p.hp = 100;
+  p.dead = false;
+  p.grounded = false;
+  p.slideTimer = 0;
+  p.sliding = false;
+  p.prevCrouch = false;
+  p.prevSlide = false;
+  p.prevFire = false;
+  resetHistory(p);
+}
+
+function makePlayer(name, isBot) {
+  const p = {
+    id: nextId++,
+    name,
+    isBot: !!isBot,
+    sock: null, // conn for humans
+    pos: { x: 0, y: 0, z: 0 },
+    vel: { x: 0, y: 0, z: 0 },
+    yaw: 0, pitch: 0,
+    hp: 100,
+    wpn: 'rifle',
+    dead: false,
+    grounded: false,
+    crouch: false,
+    ads: false,
+    input: { yaw: 0, pitch: 0, mx: 0, mz: 0, jump: false, crouch: false, slide: false, fire: false, wpn: 'rifle', ads: false },
+    prevCrouch: false,
+    prevSlide: false,
+    prevFire: false,
+    nextFireAt: 0,
+    lastWpn: 'rifle',
+    slideTimer: 0,
+    sliding: false,
+    rttMs: 60,
+    history: [],
+    respawnAt: 0,
+    lastAttackerId: null,
+    ai: null,
+  };
+  players.set(p.id, p);
+  spawnPlayer(p);
+  return p;
+}
+
+// ---------- bots ----------
+let botNameIdx = 0;
+function createBot() {
+  const used = new Set([...players.values()].map(p => p.name));
+  let name = BOT_NAMES[botNameIdx++ % BOT_NAMES.length];
+  if (used.has(name)) {
+    let n = 2;
+    while (used.has(name + n)) n++;
+    name = name + n;
+  }
+  const p = makePlayer(name, true);
+  const cycle = ['rifle', 'smg', 'rifle', 'shotgun', 'smg', 'rifle', 'sniper'];
+  p.wpn = cycle[p.id % cycle.length];
+  p.lastWpn = p.wpn;
+  p.rttMs = 30 + (p.id % 5) * 8;
+  p.ai = {
+    wpIdx: Math.floor(Math.random() * MAP.waypoints.length),
+    targetId: null, acquireAt: 0, reaction: 0.35 + (p.id % 5) * 0.07,
+    errX: 0, errY: 0, errZ: 0, nextErrAt: 0,
+    burstUntil: 0, pauseUntil: 0,
+    strafeDir: 1, strafeUntil: 0,
+    stuckAt: 0, stuckX: p.pos.x, stuckZ: p.pos.z, stuckTimer: 0,
+  };
+  pendingEvents.push({ k: 'spawn', id: p.id });
+  return p;
+}
+
+function ensureBots() {
+  while (players.size < BOT_TARGET) createBot();
+}
+
+// Ray vs map boxes only; returns nearest t >= 0 or Infinity.
+function rayVsMap(o, d, maxT) {
+  let best = maxT;
+  for (const b of BOXES) {
+    let tmin = 0, tmax = best;
+    // X slab
+    if (Math.abs(d.x) < 1e-12) { if (o.x < b.minX || o.x > b.maxX) continue; }
+    else {
+      let t1 = (b.minX - o.x) / d.x, t2 = (b.maxX - o.x) / d.x;
+      if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+      tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+      if (tmax < tmin) continue;
+    }
+    if (Math.abs(d.y) < 1e-12) { if (o.y < b.minY || o.y > b.maxY) continue; }
+    else {
+      let t1 = (b.minY - o.y) / d.y, t2 = (b.maxY - o.y) / d.y;
+      if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+      tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+      if (tmax < tmin) continue;
+    }
+    if (Math.abs(d.z) < 1e-12) { if (o.z < b.minZ || o.z > b.maxZ) continue; }
+    else {
+      let t1 = (b.minZ - o.z) / d.z, t2 = (b.maxZ - o.z) / d.z;
+      if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+      tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+      if (tmax < tmin) continue;
+    }
+    if (tmin < best) best = tmin;
+  }
+  return best;
+}
+
+// Bot "brains": produce a normal input object; it then goes through the
+// exact same movement + hitscan path as a human input.
+function botThink(p) {
+  const ai = p.ai;
+  const inp = { yaw: p.yaw, pitch: p.pitch, mx: 0, mz: 0, jump: false, crouch: false, slide: false, fire: false, wpn: p.wpn, ads: false };
+  const eye = { x: p.pos.x, y: p.pos.y + EYE_H, z: p.pos.z };
+
+  // acquire nearest visible alive opponent
+  let target = null, targetDist = Infinity;
+  for (const q of players.values()) {
+    if (q === p || q.dead) continue;
+    const dx = q.pos.x - p.pos.x, dy = (q.pos.y + 1.1) - eye.y, dz = q.pos.z - p.pos.z;
+    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist > 70 || dist >= targetDist) continue;
+    const inv = dist > 0 ? 1 / dist : 0;
+    const dir = { x: dx * inv, y: dy * inv, z: dz * inv };
+    if (rayVsMap(eye, dir, dist - 0.5) < dist - 0.5) continue; // wall in the way
+    target = q; targetDist = dist;
+  }
+
+  let moveX = 0, moveZ = 0;
+  if (target) {
+    if (ai.targetId !== target.id) {
+      ai.targetId = target.id;
+      ai.acquireAt = simTime;
+      ai.burstUntil = 0; ai.pauseUntil = 0;
+      ai.nextErrAt = 0;
+    }
+    // aim with reaction-delayed tracking + aim error (refreshed periodically)
+    if (simTime >= ai.nextErrAt) {
+      ai.nextErrAt = simTime + 0.18 + Math.random() * 0.12;
+      const w = WEAPONS[p.wpn];
+      const errR = targetDist * (p.wpn === 'sniper' ? 0.005 : p.wpn === 'smg' ? 0.014 : 0.010);
+      const a = Math.random() * Math.PI * 2, rr = Math.sqrt(Math.random()) * errR;
+      ai.errX = Math.cos(a) * rr; ai.errZ = Math.sin(a) * rr;
+      ai.errY = (Math.random() * 2 - 1) * errR * 0.5;
+    }
+    const lead = 0.12; // s of target-velocity lead, partially covering reaction lag
+    const ax = target.pos.x + target.vel.x * lead + ai.errX;
+    const ay = target.pos.y + 1.1 + ai.errY;
+    const az = target.pos.z + target.vel.z * lead + ai.errZ;
+    const dx = ax - eye.x, dy = ay - eye.y, dz = az - eye.z;
+    const len = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+    inp.yaw = Math.atan2(-dx, -dz);
+    inp.pitch = Math.asin(clamp(dy / len, -1, 1));
+
+    // movement: close in, back off, or strafe in the sweet spot
+    const tx = target.pos.x - p.pos.x, tz = target.pos.z - p.pos.z;
+    const td = Math.sqrt(tx * tx + tz * tz) || 1;
+    const ux = tx / td, uz = tz / td;
+    if (simTime >= ai.strafeUntil) {
+      ai.strafeUntil = simTime + 0.8 + Math.random() * 1.2;
+      ai.strafeDir = Math.random() < 0.5 ? -1 : 1;
+    }
+    if (targetDist > 16) { moveX = ux; moveZ = uz; }
+    else if (targetDist < 6) { moveX = -ux; moveZ = -uz; }
+    else { moveX = -uz * ai.strafeDir; moveZ = ux * ai.strafeDir; }
+
+    // firing with reaction delay + burst/pause cadence
+    const reacted = simTime - ai.acquireAt >= ai.reaction;
+    if (reacted) {
+      if (simTime >= ai.pauseUntil) {
+        if (ai.burstUntil === 0) ai.burstUntil = simTime + 0.4 + Math.random() * 0.7;
+        inp.fire = true;
+        if (simTime >= ai.burstUntil) {
+          ai.burstUntil = 0;
+          ai.pauseUntil = simTime + 0.35 + Math.random() * 0.5;
+          inp.fire = false;
+        }
+      }
+    }
+    inp.ads = targetDist > 10;
+    if (Math.random() < 0.002) inp.jump = true;
+  } else {
+    ai.targetId = null;
+    const wp = MAP.waypoints[ai.wpIdx % MAP.waypoints.length];
+    const dx = wp.x - p.pos.x, dz = wp.z - p.pos.z;
+    const dist = Math.sqrt(dx * dx + dz * dz);
+    if (dist < 2.5) {
+      ai.wpIdx = (ai.wpIdx + 1) % MAP.waypoints.length;
+    } else {
+      inp.yaw = Math.atan2(-dx, -dz);
+      inp.pitch = 0;
+      moveX = dx / dist; moveZ = dz / dist;
+    }
+    // stuck detection: skip waypoint + hop
+    ai.stuckTimer += STEP;
+    if (ai.stuckTimer >= 1.5) {
+      const moved = Math.hypot(p.pos.x - ai.stuckX, p.pos.z - ai.stuckZ);
+      ai.stuckX = p.pos.x; ai.stuckZ = p.pos.z; ai.stuckTimer = 0;
+      if (moved < 0.6) {
+        ai.wpIdx = (ai.wpIdx + 1) % MAP.waypoints.length;
+        inp.jump = true;
+      }
+    }
+  }
+
+  // world-space desired move -> yaw-local mx/mz
+  const fwdX = -Math.sin(inp.yaw), fwdZ = -Math.cos(inp.yaw);
+  const rgtX = Math.cos(inp.yaw), rgtZ = -Math.sin(inp.yaw);
+  inp.mz = moveX * fwdX + moveZ * fwdZ;
+  inp.mx = moveX * rgtX + moveZ * rgtZ;
+  const ml = Math.hypot(inp.mx, inp.mz);
+  if (ml > 1) { inp.mx /= ml; inp.mz /= ml; }
+  return inp;
+}
+
+// ---------- movement (authoritative, shared by humans and bots) ----------
+function accelerate(p, wishX, wishZ, wishSpeed, accel, dt) {
+  const cur = p.vel.x * wishX + p.vel.z * wishZ;
+  const add = wishSpeed - cur;
+  if (add <= 0) return;
+  const amount = Math.min(accel * wishSpeed * dt, add);
+  p.vel.x += amount * wishX;
+  p.vel.z += amount * wishZ;
+}
+
+function moveAxis(p, axis, delta) {
+  if (delta === 0) return;
+  p.pos[axis] += delta;
+  if (axis === 'x') {
+    if (delta > 0) {
+      let m = Infinity;
+      for (const b of BOXES) if (overlaps(p, b)) m = Math.min(m, b.minX);
+      if (m !== Infinity) { p.pos.x = m - PLAYER_R; p.vel.x = 0; }
+    } else {
+      let m = -Infinity;
+      for (const b of BOXES) if (overlaps(p, b)) m = Math.max(m, b.maxX);
+      if (m !== -Infinity) { p.pos.x = m + PLAYER_R; p.vel.x = 0; }
+    }
+  } else if (axis === 'z') {
+    if (delta > 0) {
+      let m = Infinity;
+      for (const b of BOXES) if (overlaps(p, b)) m = Math.min(m, b.minZ);
+      if (m !== Infinity) { p.pos.z = m - PLAYER_R; p.vel.z = 0; }
+    } else {
+      let m = -Infinity;
+      for (const b of BOXES) if (overlaps(p, b)) m = Math.max(m, b.maxZ);
+      if (m !== -Infinity) { p.pos.z = m + PLAYER_R; p.vel.z = 0; }
+    }
+  } else { // y
+    if (delta < 0) {
+      let top = -Infinity;
+      for (const b of BOXES) if (overlaps(p, b)) top = Math.max(top, b.maxY);
+      if (top !== -Infinity) { p.pos.y = top; p.vel.y = 0; p.grounded = true; }
+    } else if (delta > 0) {
+      let ceil = Infinity;
+      for (const b of BOXES) if (overlaps(p, b)) ceil = Math.min(ceil, b.minY);
+      if (ceil !== Infinity) { p.pos.y = ceil - PLAYER_H; p.vel.y = 0; }
+    }
+  }
+}
+
+function stepPlayer(p, dt) {
+  const inp = p.input;
+  p.yaw = isNum(inp.yaw) ? inp.yaw : p.yaw;
+  p.pitch = clamp(isNum(inp.pitch) ? inp.pitch : p.pitch, -1.45, 1.45);
+  const wasGrounded = p.grounded;
+
+  // weapon switch (validated ids only)
+  const w = normalizeWpn(inp.wpn, p.wpn);
+  if (w !== p.wpn) { p.wpn = w; p.nextFireAt = Math.max(p.nextFireAt, simTime + 0.15); }
+  p.crouch = !!inp.crouch;
+  p.ads = !!inp.ads;
+
+  // wish direction from yaw-local input (mx strafe right, mz forward)
+  let wishX = (-Math.sin(p.yaw)) * inp.mz + Math.cos(p.yaw) * inp.mx;
+  let wishZ = (-Math.cos(p.yaw)) * inp.mz + (-Math.sin(p.yaw)) * inp.mx;
+  const wl = Math.hypot(wishX, wishZ);
+  if (wl > 1e-9) { wishX /= wl; wishZ /= wl; } else { wishX = 0; wishZ = 0; }
+  const hasWish = wl > 1e-9;
+
+  // slide burst: crouch pressed (edge, or slide input) at speed > 5
+  const hSpeed = Math.hypot(p.vel.x, p.vel.z);
+  const crouchEdge = (p.crouch && !p.prevCrouch) || (!!inp.slide && !p.prevSlide);
+  if (crouchEdge && wasGrounded && hSpeed > SLIDE_MIN_SPEED) {
+    p.vel.x *= SLIDE_MULT;
+    p.vel.z *= SLIDE_MULT;
+    p.slideTimer = SLIDE_TIME;
+  }
+  if (p.slideTimer > 0) p.slideTimer -= dt;
+  p.sliding = p.crouch && p.slideTimer > 0 && wasGrounded;
+
+  // bhop: jumping on ground contact skips friction entirely, preserving speed
+  let jumping = false;
+  if (wasGrounded && inp.jump) jumping = true;
+
+  if (wasGrounded && !jumping) {
+    // ground friction: exponential decay (slower while the slide burst decays)
+    const coeff = p.sliding ? 1.2 : GROUND_FRICTION;
+    const f = Math.exp(-coeff * dt);
+    p.vel.x *= f; p.vel.z *= f;
+  }
+
+  if (hasWish) {
+    if (wasGrounded && !jumping) accelerate(p, wishX, wishZ, WALK_SPEED, GROUND_ACCEL, dt);
+    else accelerate(p, wishX, wishZ, WALK_SPEED, AIR_ACCEL, dt);
+  }
+
+  // gravity, then the jump impulse overrides it this tick
+  p.vel.y += GRAVITY * dt;
+  if (jumping) p.vel.y = JUMP_VEL;
+
+  p.grounded = false;
+  moveAxis(p, 'x', p.vel.x * dt);
+  moveAxis(p, 'z', p.vel.z * dt);
+  moveAxis(p, 'y', p.vel.y * dt);
+
+  p.prevCrouch = p.crouch;
+  p.prevSlide = !!inp.slide;
+}
+
+// ---------- hitscan with lag compensation ----------
+function historyPos(p, t, out) {
+  const h = p.history;
+  if (!h.length) { out.x = p.pos.x; out.y = p.pos.y; out.z = p.pos.z; return out; }
+  if (t <= h[0].t) { out.x = h[0].x; out.y = h[0].y; out.z = h[0].z; return out; }
+  const last = h[h.length - 1];
+  if (t >= last.t) { out.x = last.x; out.y = last.y; out.z = last.z; return out; }
+  for (let i = 1; i < h.length; i++) {
+    if (h[i].t >= t) {
+      const a = h[i - 1], b = h[i];
+      const span = b.t - a.t;
+      const f = span > 0 ? (t - a.t) / span : 0;
+      out.x = a.x + (b.x - a.x) * f;
+      out.y = a.y + (b.y - a.y) * f;
+      out.z = a.z + (b.z - a.z) * f;
+      return out;
+    }
+  }
+  out.x = last.x; out.y = last.y; out.z = last.z;
+  return out;
+}
+
+// Slab ray vs one AABB; returns entry t (>=0) or Infinity.
+function rayVsAABB(o, d, minX, minY, minZ, maxX, maxY, maxZ) {
+  let tmin = 0, tmax = Infinity;
+  if (Math.abs(d.x) < 1e-12) { if (o.x < minX || o.x > maxX) return Infinity; }
+  else {
+    let t1 = (minX - o.x) / d.x, t2 = (maxX - o.x) / d.x;
+    if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+    tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+    if (tmax < tmin) return Infinity;
+  }
+  if (Math.abs(d.y) < 1e-12) { if (o.y < minY || o.y > maxY) return Infinity; }
+  else {
+    let t1 = (minY - o.y) / d.y, t2 = (maxY - o.y) / d.y;
+    if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+    tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+    if (tmax < tmin) return Infinity;
+  }
+  if (Math.abs(d.z) < 1e-12) { if (o.z < minZ || o.z > maxZ) return Infinity; }
+  else {
+    let t1 = (minZ - o.z) / d.z, t2 = (maxZ - o.z) / d.z;
+    if (t1 > t2) { const t = t1; t1 = t2; t2 = t; }
+    tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+    if (tmax < tmin) return Infinity;
+  }
+  return tmin;
+}
+
+const _hp = { x: 0, y: 0, z: 0 };
+function shoot(p) {
+  const w = WEAPONS[p.wpn] || WEAPONS.rifle;
+  const origin = { x: p.pos.x, y: p.pos.y + EYE_H, z: p.pos.z };
+  const cp = Math.cos(p.pitch);
+  let dir = { x: -Math.sin(p.yaw) * cp, y: Math.sin(p.pitch), z: -Math.cos(p.yaw) * cp };
+
+  // spread: weapon base, grows with movement/air, shrinks when ADS
+  const hSpeed = Math.hypot(p.vel.x, p.vel.z);
+  let spread = w.spread * (1 + hSpeed * 0.06 + (p.grounded ? 0 : 0.5));
+  if (p.ads) spread *= 0.35;
+  if (spread > 0) {
+    const up = Math.abs(dir.y) > 0.99 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 1, z: 0 };
+    // right = normalize(cross(dir, up)); tangent = cross(right, dir)
+    let rx = dir.y * up.z - dir.z * up.y;
+    let ry = dir.z * up.x - dir.x * up.z;
+    let rz = dir.x * up.y - dir.y * up.x;
+    const rl = Math.hypot(rx, ry, rz) || 1; rx /= rl; ry /= rl; rz /= rl;
+    const tx = ry * dir.z - rz * dir.y, ty = rz * dir.x - rx * dir.z, tz = rx * dir.y - ry * dir.x;
+    const gx = (Math.random() * 2 - 1) * spread;
+    const gy = (Math.random() * 2 - 1) * spread;
+    dir = { x: dir.x + rx * gx + tx * gy, y: dir.y + ry * gx + ty * gy, z: dir.z + rz * gx + tz * gy };
+    const dl = Math.hypot(dir.x, dir.y, dir.z) || 1;
+    dir.x /= dl; dir.y /= dl; dir.z /= dl;
+  }
+
+  // lag compensation: rewind targets by rtt/2 within the stored 1s history
+  const rewind = clamp((p.rttMs / 2) / 1000, 0, HISTORY_SECS);
+  const atTime = simTime - rewind;
+  const wallT = rayVsMap(origin, dir, MAX_RANGE);
+
+  const pellets = w.pellets || 1;
+  for (let pellet = 0; pellet < pellets; pellet++) {
+  if (pellets > 1 && pellet > 0) {
+    // re-roll spread for subsequent shotgun pellets
+    const up2 = Math.abs(dir.y) > 0.99 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 1, z: 0 };
+    let rx2 = dir.y * up2.z - dir.z * up2.y; let ry2 = dir.z * up2.x - dir.x * up2.z; let rz2 = dir.x * up2.y - dir.y * up2.x;
+    const rl2 = Math.hypot(rx2, ry2, rz2) || 1; rx2 /= rl2; ry2 /= rl2; rz2 /= rl2;
+    const tx2 = ry2 * dir.z - rz2 * dir.y, ty2 = rz2 * dir.x - rx2 * dir.z, tz2 = rx2 * dir.y - ry2 * dir.x;
+    const gx2 = (Math.random() * 2 - 1) * spread, gy2 = (Math.random() * 2 - 1) * spread;
+    dir = { x: dir.x + rx2 * gx2 + tx2 * gy2, y: dir.y + ry2 * gx2 + ty2 * gy2, z: dir.z + rz2 * gx2 + tz2 * gy2 };
+    const dl2 = Math.hypot(dir.x, dir.y, dir.z) || 1; dir.x /= dl2; dir.y /= dl2; dir.z /= dl2;
+  }
+  let bestP = null, bestT = wallT, bestHead = false;
+  for (const q of players.values()) {
+    if (q === p || q.dead) continue;
+    historyPos(q, atTime, _hp);
+    const t = rayVsAABB(origin, dir,
+      _hp.x - PLAYER_R, _hp.y, _hp.z - PLAYER_R,
+      _hp.x + PLAYER_R, _hp.y + PLAYER_H, _hp.z + PLAYER_R);
+    if (t < bestT) {
+      bestT = t; bestP = q;
+      const hitY = origin.y + dir.y * t;
+      bestHead = hitY >= _hp.y + PLAYER_H - HEAD_TOP; // top 0.3 of AABB
+    }
+  }
+  if (!bestP) continue;
+
+  const dmg = Math.round(w.dmg * (bestHead ? 2 : 1));
+  bestP.hp -= dmg;
+  bestP.lastAttackerId = p.id;
+  pendingEvents.push({ k: 'hit', by: p.id, target: bestP.id, dmg, head: bestHead });
+  if (bestP.hp <= 0) {
+    bestP.hp = 0;
+    bestP.dead = true;
+    bestP.vel.x = 0; bestP.vel.y = 0; bestP.vel.z = 0;
+    bestP.input.fire = false;
+    bestP.respawnAt = simTime + RESPAWN_DELAY;
+    pendingEvents.push({ k: 'kill', by: p.id, target: bestP.id, wpn: (p.wpn in WPN_TO_NUM ? WPN_TO_NUM[p.wpn] : 0), head: bestHead });
+  }
+  if (bestP && bestP.dead) break; // target down: remaining pellets held
+  } // pellet loop
+}
+
+function stepShooting(p) {
+  const inp = p.input;
+  const fire = !!inp.fire;
+  const w = WEAPONS[p.wpn] || WEAPONS.rifle;
+  const edge = fire && !p.prevFire;
+  if (fire && simTime >= p.nextFireAt && (w.auto || edge)) {
+    shoot(p);
+    p.nextFireAt = simTime + 1 / w.rof;
+  }
+  p.prevFire = fire;
+}
+
+// ---------- fixed-step simulation ----------
+function step() {
+  tickCount++;
+  simTime += STEP;
+
+  ensureBots();
+
+  for (const p of players.values()) {
+    if (p.dead) {
+      if (simTime >= p.respawnAt) {
+        spawnPlayer(p);
+        pendingEvents.push({ k: 'respawn', id: p.id });
+      }
+    } else {
+      if (p.isBot) p.input = botThink(p);
+      stepPlayer(p, STEP);
+      stepShooting(p);
+    }
+    // record position history (1s window) for lag compensation
+    const h = p.history || (p.history = []);
+    const last = h[h.length - 1];
+    if (!last || Math.abs(last.t - simTime) > 1e-9) {
+      h.push({ t: simTime, x: p.pos.x, y: p.pos.y, z: p.pos.z });
+    }
+    while (h.length > 1 && h[0].t < simTime - HISTORY_SECS - 0.2) h.shift();
+  }
+
+  if (simTime >= nextBroadcastAt) {
+    broadcastState();
+    while (nextBroadcastAt <= simTime) nextBroadcastAt += 1 / BROADCAST_HZ;
+  }
+}
+
+// ---------- state broadcast (backpressure-safe) ----------
+function playerRow(p) {
+  return {
+    id: p.id, name: p.name,
+    x: r3(p.pos.x), y: r3(p.pos.y), z: r3(p.pos.z),
+    yaw: r3(p.yaw), pitch: r3(p.pitch),
+    hp: Math.max(0, Math.round(p.hp)),
+    wpn: (p.wpn in WPN_TO_NUM ? WPN_TO_NUM[p.wpn] : 0),
+    dead: !!p.dead,
+    ads: !!p.ads,
+    crouch: !!p.crouch,
+  };
+}
+
+function broadcastState() {
+  const msg = JSON.stringify({ t: 'state', tick: tickCount, players: [...players.values()].map(playerRow), events: pendingEvents });
+  pendingEvents = [];
+  for (const conn of conns) {
+    if (!conn.joined || conn.cleaned) continue;
+    sendText(conn, msg);
+  }
+}
+
+// ---------- WebSocket RFC 6455 (hand-rolled) ----------
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function encodeFrame(payload, opcode) {
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.from([0x80 | opcode, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode; header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode; header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function sendFrame(conn, opcode, payload) {
+  if (conn.cleaned || !conn.socket || conn.socket.destroyed || !conn.socket.writable) return false;
+  // backpressure guard: never queue unbounded state frames behind a slow reader
+  if (conn.socket.writableLength > 1024 * 1024) return false;
+  try {
+    conn.socket.write(encodeFrame(payload, opcode));
+    return true;
+  } catch (_) {
+    cleanupConn(conn);
+    return false;
+  }
+}
+
+function sendText(conn, text) {
+  return sendFrame(conn, 0x1, Buffer.from(text, 'utf8'));
+}
+
+function cleanupConn(conn) {
+  if (conn.cleaned) return;
+  conn.cleaned = true;
+  conns.delete(conn);
+  try { if (conn.socket && !conn.socket.destroyed) conn.socket.destroy(); } catch (_) {}
+  if (conn.playerId != null) {
+    const p = players.get(conn.playerId);
+    if (p && !p.isBot) {
+      players.delete(p.id);
+      ensureBots(); // humans displace bots; refill immediately on leave
+    }
+    conn.playerId = null;
+  }
+}
+
+function feedFrames(conn, chunk) {
+  conn.buffer = conn.buffer.length ? Buffer.concat([conn.buffer, chunk]) : chunk;
+  for (;;) {
+    const buf = conn.buffer;
+    if (buf.length < 2) return;
+    const b0 = buf[0], b1 = buf[1];
+    const fin = (b0 & 0x80) !== 0;
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f;
+    let off = 2;
+    if (len === 126) {
+      if (buf.length < off + 2) return;
+      len = buf.readUInt16BE(off); off += 2;
+    } else if (len === 127) {
+      if (buf.length < off + 8) return;
+      const big = buf.readBigUInt64BE(off);
+      if (big > BigInt(MAX_PAYLOAD)) { cleanupConn(conn); return; }
+      len = Number(big); off += 8;
+    }
+    if (len > MAX_PAYLOAD) { cleanupConn(conn); return; }
+    let maskKey = null;
+    if (masked) {
+      if (buf.length < off + 4) return;
+      maskKey = buf.subarray(off, off + 4); off += 4;
+    }
+    if (buf.length < off + len) return;
+    let payload = buf.subarray(off, off + len);
+    conn.buffer = buf.subarray(off + len);
+    if (masked) {
+      const un = Buffer.allocUnsafe(len);
+      for (let i = 0; i < len; i++) un[i] = payload[i] ^ maskKey[i & 3];
+      payload = un;
+    } else {
+      payload = Buffer.from(payload);
+    }
+    if (!handleFrame(conn, fin, opcode, payload)) return; // conn closed
+  }
+}
+
+function handleFrame(conn, fin, opcode, payload) {
+  try {
+    if (opcode === 0x8) { // close
+      sendFrame(conn, 0x8, payload);
+      cleanupConn(conn);
+      return false;
+    }
+    if (opcode === 0x9) { sendFrame(conn, 0xA, payload); return true; } // ping -> pong
+    if (opcode === 0xA) { conn.lastPongAt = Date.now(); return true; }   // pong
+    if (opcode === 0x1 || opcode === 0x2) {
+      if (fin) { onMessage(conn, payload); return !conn.cleaned; }
+      conn.frags = [payload]; conn.fragOpcode = opcode;
+      return true;
+    }
+    if (opcode === 0x0) {
+      if (!conn.frags) return true; // stray continuation: ignore
+      conn.frags.push(payload);
+      if (fin) {
+        const full = Buffer.concat(conn.frags);
+        conn.frags = null; conn.fragOpcode = 0;
+        onMessage(conn, full);
+      }
+      return !conn.cleaned;
+    }
+    return true; // unknown opcode: ignore, stay robust
+  } catch (_) {
+    return true; // a bad frame must never take the server down
+  }
+}
+
+function onMessage(conn, payload) {
+  let msg;
+  try { msg = JSON.parse(payload.toString('utf8')); } catch (_) { return; }
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.t === 'ping') {
+    // best-effort RTT estimate for lag compensation when ts is epoch-ms
+    if (isNum(msg.ts) && msg.ts > 1e12) {
+      const oneWay = Date.now() - msg.ts;
+      if (oneWay >= 0 && oneWay < 1000) {
+        const p = conn.playerId != null ? players.get(conn.playerId) : null;
+        if (p) p.rttMs = clamp(p.rttMs * 0.7 + (oneWay * 2) * 0.3, 0, 500);
+      }
+    }
+    sendText(conn, JSON.stringify({ t: 'pong', ts: msg.ts === undefined ? null : msg.ts }));
+    return;
+  }
+
+  if (msg.t === 'join') {
+    if (conn.joined) return;
+    conn.joined = true;
+    const humans = [...players.values()].filter(p => !p.isBot).length;
+    if (humans >= MAX_PLAYERS) {
+      conn.spectator = true; // spectators still receive state broadcasts
+      sendText(conn, JSON.stringify({ t: 'welcome', id: 0, map: WELCOME_MAP }));
+      return;
+    }
+    // humans displace bots so the total stays filled to BOT_TARGET
+    if (players.size >= BOT_TARGET) {
+      let victim = null;
+      for (const p of players.values()) if (p.isBot && (!victim || p.id > victim.id)) victim = p;
+      if (victim) players.delete(victim.id);
+    }
+    let name = typeof msg.name === 'string' ? msg.name.trim().slice(0, 24) : '';
+    if (!name) name = 'Player';
+    const p = makePlayer(name, false);
+    p.sock = conn;
+    conn.playerId = p.id;
+    pendingEvents.push({ k: 'spawn', id: p.id });
+    sendText(conn, JSON.stringify({ t: 'welcome', id: p.id, map: WELCOME_MAP }));
+    return;
+  }
+
+  if (msg.t === 'input') {
+    if (conn.playerId == null) return;
+    const p = players.get(conn.playerId);
+    if (!p || p.isBot) return;
+    // Inputs-only authority: read ONLY input fields. Any client-sent
+    // x/y/z/vx/vy/vz/hp/etc. are ignored by construction.
+    const inp = p.input;
+    if (isNum(msg.yaw)) inp.yaw = msg.yaw;
+    if (isNum(msg.pitch)) inp.pitch = clamp(msg.pitch, -1.45, 1.45);
+    inp.mx = isNum(msg.mx) ? clamp(msg.mx, -1, 1) : 0;
+    inp.mz = isNum(msg.mz) ? clamp(msg.mz, -1, 1) : 0;
+    const ml = Math.hypot(inp.mx, inp.mz);
+    if (ml > 1) { inp.mx /= ml; inp.mz /= ml; }
+    inp.jump = msg.jump === true;
+    inp.crouch = msg.crouch === true;
+    inp.slide = msg.slide === true;
+    inp.fire = msg.fire === true;
+    inp.ads = msg.ads === true;
+    inp.wpn = normalizeWpn(msg.wpn, p.wpn);
+  }
+  // unknown message types: ignore
+}
+
+// ---------- HTTP server: /health only, everything else is the WS upgrade ----------
+const server = http.createServer((req, res) => {
+  let pathname = '/';
+  try { pathname = new URL(req.url || '/', 'http://localhost').pathname; } catch (_) {}
+  if (pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const body = JSON.stringify({ ok: true, players: players.size });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ok: false, error: 'not found' }));
+});
+
+server.on('upgrade', (req, socket, head) => {
+  try {
+    const key = req.headers['sec-websocket-key'];
+    const upgrade = String(req.headers.upgrade || '').toLowerCase();
+    if (!key || upgrade !== 'websocket') { socket.destroy(); return; }
+    const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+    socket.setNoDelay(true);
+    socket.setTimeout(0);
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+    const conn = {
+      socket, buffer: Buffer.alloc(0), frags: null, fragOpcode: 0,
+      joined: false, spectator: false, playerId: null,
+      cleaned: false, lastPongAt: Date.now(),
+    };
+    conns.add(conn);
+    socket.on('data', chunk => { try { feedFrames(conn, chunk); } catch (_) { cleanupConn(conn); } });
+    socket.on('error', () => cleanupConn(conn));
+    socket.on('close', () => cleanupConn(conn));
+    socket.on('end', () => cleanupConn(conn));
+    if (head && head.length) { try { feedFrames(conn, head); } catch (_) { cleanupConn(conn); } }
+  } catch (_) {
+    try { socket.destroy(); } catch (_) {}
+  }
+});
+
+server.on('clientError', (err, socket) => { try { socket.destroy(); } catch (_) {} });
+
+// ---------- main loop: fixed-step accumulator ----------
+ensureBots();
+let lastReal = Date.now();
+let accMs = 0;
+const loopTimer = setInterval(() => {
+  const now = Date.now();
+  accMs += Math.min(now - lastReal, 250);
+  lastReal = now;
+  const stepMs = 1000 / TICK_HZ;
+  let guard = 0;
+  while (accMs >= stepMs && guard++ < 8) {
+    try { step(); } catch (e) { console.error('tick error:', e && e.message); }
+    accMs -= stepMs;
+  }
+  if (guard >= 8) accMs = 0; // drop backlog rather than spiral
+}, 10);
+
+// occasional protocol-level ping so dead sockets surface and get cleaned up
+const pingTimer = setInterval(() => {
+  for (const conn of [...conns]) {
+    if (conn.cleaned) continue;
+    if (Date.now() - conn.lastPongAt > 60000 && conn.joined) { cleanupConn(conn); continue; }
+    sendFrame(conn, 0x9, Buffer.alloc(0));
+  }
+}, 30000);
+if (pingTimer.unref) pingTimer.unref();
+
+// ---------- graceful shutdown ----------
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log('klunker-server shutting down (' + signal + ')');
+  clearInterval(loopTimer);
+  clearInterval(pingTimer);
+  for (const conn of [...conns]) {
+    try { sendFrame(conn, 0x8, Buffer.alloc(0)); } catch (_) {}
+    try { conn.socket.end(); } catch (_) {}
+  }
+  let done = false;
+  const finish = () => { if (!done) { done = true; process.exit(0); } };
+  try { server.close(finish); } catch (_) { finish(); }
+  setTimeout(finish, 2000).unref();
+  // sockets that ignore FIN get destroyed shortly after
+  setTimeout(() => { for (const conn of [...conns]) { try { conn.socket.destroy(); } catch (_) {} } }, 250).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('uncaughtException', e => { console.error('uncaughtException:', e && e.message); });
+process.on('unhandledRejection', e => { console.error('unhandledRejection:', e && e && e.message ? e.message : e); });
+
+server.listen(PORT, () => {
+  console.log(`klunker-server listening on port ${PORT} map=${WELCOME_MAP.name} boxes=${WELCOME_MAP.boxes.length} spawns=${WELCOME_MAP.spawns.length} players=${players.size}`);
+});
