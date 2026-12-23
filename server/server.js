@@ -7,7 +7,7 @@
  * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
  *
  * Protocol (EXACT):
- *   client -> server {t:'join',name,map?}  map: 'factory9'|'courtyard'|'pit' (or display names); missing/unknown -> factory9
+ *   client -> server {t:'join',name,map?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9
  *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
  *             {t:'ping',ts}
  *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
@@ -63,7 +63,7 @@ const BOT_NAMES = ['Viper', 'Ghost', 'Juno', 'Koda', 'Rune', 'Sable', 'Onyx', 'E
 // Map registry (server/maps.js): per-map data + precomputed collision
 // AABBs (center+size boxes) + welcome payload. Legacy MAP export is
 // factory9; WELCOME_MAP kept as the factory9 welcome for the boot log.
-const MAP_KEYS = ['factory9', 'courtyard', 'pit'];
+const MAP_KEYS = ['factory9', 'courtyard', 'pit', 'fourcorners'];
 const MAPS_REG = {};
 for (const key of MAP_KEYS) {
   const m = MAP[key];
@@ -90,6 +90,7 @@ function resolveMapKey(raw) {
   const s = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
   if (s === 'courtyard') return 'courtyard';
   if (s === 'pit' || s === 'thepit' || s === 'arena') return 'pit';
+  if (s === 'fourcorners' || s === 'fourcorner' || s === 'corners') return 'fourcorners';
   return 'factory9'; // 'factory9', 'factory', unknown -> factory9
 }
 
@@ -900,9 +901,14 @@ function onMessage(conn, payload) {
 const server = http.createServer((req, res) => {
   let pathname = '/';
   try { pathname = new URL(req.url || '/', 'http://localhost').pathname; } catch (_) {}
+  if (pathname === '/health' && req.method === 'OPTIONS') {
+    res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type' });
+    res.end();
+    return;
+  }
   if (pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
     const body = JSON.stringify({ ok: true, players: players.size });
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS' });
     res.end(req.method === 'HEAD' ? undefined : body);
     return;
   }
