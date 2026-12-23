@@ -9,7 +9,7 @@ export class NetClient {
   constructor(url, handlers) {
     this.url = url; this.h = handlers || {};
     this.ws = null; this.open = false;
-    this.myId = null; this.welcomeMap = null; this.mapSlug = null;
+    this.myId = null; this.welcomeMap = null; this.mapSlug = null; this.modeKey = 'ffa'; this._modeGiven = false;
     this.lastStateAt = 0; this.lastStatePlayers = 0; this.lastTick = -1;
     this.stateFresh = false;
     this.pingMs = null; this._pingSent = new Map();
@@ -17,19 +17,28 @@ export class NetClient {
     this.buffers = new Map(); // id -> [{t,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,name}]
     this.latest = new Map();  // id -> player object (authoritative snapshot fields)
   }
-  // map: slug string ('factory9'|'courtyard'|'pit') or {map: slug}. Omitted/null
-  // reuses the slug from the last connect() (reconnect-safe); never given -> no
-  // map field is sent and the server defaults (factory9). Backward compatible.
-  connect(name, map) {
+  // map: slug string ('factory9'|'courtyard'|'pit'|'fourcorners') or {map: slug, mode}.
+  // mode: 'ffa' | 'teams' (aliases team/tdm), as 3rd arg or object field.
+  // Omitted/null reuses the last connect() values (reconnect-safe); never given
+  // -> no mode field is sent and the server defaults (ffa). Backward compatible.
+  connect(name, map, mode) {
     this.name = name;
-    const slug = (map && typeof map === 'object') ? map.map : map;
+    let slug, md;
+    if (map && typeof map === 'object') { slug = map.map; md = map.mode; } else { slug = map; }
+    if (mode !== undefined) md = mode;
     if (typeof slug === 'string' && slug) this.mapSlug = slug;
+    if (typeof md === 'string' && md) {
+      this._modeGiven = true;
+      const n = md.trim().toLowerCase().replace(/[\s_-]+/g, '');
+      this.modeKey = (n === 'teams' || n === 'team' || n === 'tdm') ? 'teams' : 'ffa';
+    }
     try { this.ws = new WebSocket(this.url); } catch (e) { this._status(); return; }
     const ws = this.ws;
     ws.onopen = () => {
       this.open = true;
       const join = { t: 'join', name: this.name || 'Player' };
       if (this.mapSlug) join.map = this.mapSlug;
+      if (this._modeGiven) join.mode = this.modeKey;
       try { ws.send(JSON.stringify(join)); } catch (e) {}
       this._pingLoop();
       this._status();
@@ -87,7 +96,7 @@ export class NetClient {
         this.latest.set(p.id, p);
         let buf = this.buffers.get(p.id);
         if (!buf) { buf = []; this.buffers.set(p.id, buf); }
-        buf.push({ t: now, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, hp: p.hp, wpn: p.wpn, dead: p.dead, ads: p.ads, crouch: p.crouch, name: p.name });
+        buf.push({ t: now, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, hp: p.hp, wpn: p.wpn, dead: p.dead, ads: p.ads, crouch: p.crouch, name: p.name, team: Number.isFinite(p.team) ? p.team : -1 });
         while (buf.length > 24) buf.shift();
       }
       for (const [id, buf] of Array.from(this.buffers.entries())) {
@@ -140,7 +149,7 @@ export class NetClient {
     while (dy < -Math.PI) dy += Math.PI * 2;
     out.yaw = a.yaw + dy * f;
     out.pitch = a.pitch + (b.pitch - a.pitch) * f;
-    out.hp = b.hp; out.wpn = b.wpn; out.dead = b.dead; out.ads = b.ads; out.crouch = b.crouch; out.name = b.name;
+    out.hp = b.hp; out.wpn = b.wpn; out.dead = b.dead; out.ads = b.ads; out.crouch = b.crouch; out.name = b.name; out.team = Number.isFinite(b.team) ? b.team : -1;
     return true;
   }
 }
