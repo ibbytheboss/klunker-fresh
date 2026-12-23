@@ -7,11 +7,11 @@
  * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
  *
  * Protocol (EXACT):
- *   client -> server {t:'join',name,map?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9
+ *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'ffa', missing/unknown -> ffa
  *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
  *             {t:'ping',ts}
  *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
- *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch}],
+ *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],
  *              events:[{k:'hit',by,target,dmg,head},{k:'kill',by,target,wpn,head},
  *                      {k:'spawn',id},{k:'respawn',id}]}
  *             {t:'pong',ts}
@@ -95,6 +95,43 @@ function resolveMapKey(raw) {
   return 'factory9'; // 'factory9', 'factory', unknown -> factory9
 }
 
+// Join mode resolution: 'teams' (aliases team/tdm) or 'ffa', case/
+// space-insensitive. Anything unknown/non-string -> ffa, so a client
+// that sends no mode plays exactly the original free-for-all.
+function resolveModeKey(raw) {
+  if (typeof raw !== 'string') return 'ffa';
+  const s = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (s === 'teams' || s === 'team' || s === 'tdm') return 'teams';
+  return 'ffa';
+}
+// A lobby is one map in one mode: FFA and Teams never share rows,
+// bots, spawns or shots even on the same map.
+function lobbyKey(mapKey, modeKey) {
+  const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
+  return mk + ':' + (modeKey === 'teams' ? 'teams' : 'ffa');
+}
+// Balanced team for a new lobby member: smaller team wins, ties are
+// random. Existing players are never reshuffled. FFA has no teams (-1).
+function pickTeamFor(mapKey, modeKey) {
+  if (modeKey !== 'teams') return -1;
+  const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
+  let red = 0, blue = 0;
+  for (const q of players.values()) {
+    if (q.mapKey !== mk || (q.modeKey || 'ffa') !== 'teams') continue;
+    if (q.team === 0) red++; else if (q.team === 1) blue++;
+  }
+  if (red < blue) return 0;
+  if (blue < red) return 1;
+  return Math.random() < 0.5 ? 0 : 1;
+}
+function isEnemy(a, b) {
+  if (!a || !b || a.mapKey !== b.mapKey) return false;
+  const am = a.modeKey || 'ffa', bm = b.modeKey || 'ffa';
+  if (am !== bm) return false;
+  if (am !== 'teams') return true;
+  return a.team !== b.team;
+}
+
 // ---------- small helpers ----------
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const isNum = v => typeof v === 'number' && Number.isFinite(v);
@@ -128,7 +165,7 @@ function chooseSpawn(self) {
   const map = MAPS_REG[self.mapKey || 'factory9'];
   const foes = [];
   for (const q of players.values()) {
-    if (q !== self && !q.dead && q.mapKey === self.mapKey) foes.push(q.pos);
+    if (q !== self && !q.dead && isEnemy(self, q)) foes.push(q.pos);
   }
   let best = map.spawns[0], bestScore = -Infinity;
   for (const s of map.spawns) {
@@ -165,12 +202,14 @@ function spawnPlayer(p) {
   resetHistory(p);
 }
 
-function makePlayer(name, isBot, mapKey) {
+function makePlayer(name, isBot, mapKey, modeKey) {
   const p = {
     id: nextId++,
     name,
     isBot: !!isBot,
     mapKey: MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9',
+    modeKey: modeKey === 'teams' ? 'teams' : 'ffa',
+    team: pickTeamFor(mapKey, modeKey),
     sock: null, // conn for humans
     pos: { x: 0, y: 0, z: 0 },
     vel: { x: 0, y: 0, z: 0 },
@@ -202,7 +241,7 @@ function makePlayer(name, isBot, mapKey) {
 
 // ---------- bots ----------
 let botNameIdx = 0;
-function createBot(mapKey) {
+function createBot(mapKey, modeKey) {
   const used = new Set([...players.values()].map(p => p.name));
   let name = BOT_NAMES[botNameIdx++ % BOT_NAMES.length];
   if (used.has(name)) {
@@ -210,7 +249,7 @@ function createBot(mapKey) {
     while (used.has(name + n)) n++;
     name = name + n;
   }
-  const p = makePlayer(name, true, mapKey);
+  const p = makePlayer(name, true, mapKey, modeKey);
   const cycle = ['rifle', 'smg', 'rifle', 'shotgun', 'smg', 'rifle', 'sniper'];
   p.wpn = cycle[p.id % cycle.length];
   p.lastWpn = p.wpn;
@@ -233,19 +272,22 @@ function createBot(mapKey) {
 // returns to 8 once everyone has left. Displacement/refill is
 // within-map only; other maps' bots are never evicted here.
 function pruneBots() {
-  const humanMaps = new Set();
-  for (const p of players.values()) if (!p.isBot) humanMaps.add(p.mapKey);
+  const humanLobbies = new Set();
+  for (const p of players.values()) if (!p.isBot) humanLobbies.add(lobbyKey(p.mapKey, p.modeKey));
   for (const p of [...players.values()]) {
-    if (p.isBot && p.mapKey !== 'factory9' && !humanMaps.has(p.mapKey)) players.delete(p.id);
+    const isBootLobby = p.mapKey === 'factory9' && (p.modeKey || 'ffa') === 'ffa';
+    if (p.isBot && !isBootLobby && !humanLobbies.has(lobbyKey(p.mapKey, p.modeKey))) players.delete(p.id);
   }
 }
 function ensureBots() {
-  const populated = new Set(['factory9']);
-  for (const p of players.values()) if (!p.isBot) populated.add(p.mapKey);
+  const populated = new Set(['factory9:ffa']);
+  for (const p of players.values()) if (!p.isBot) populated.add(lobbyKey(p.mapKey, p.modeKey));
   for (const key of populated) {
+    const sep = key.lastIndexOf(':');
+    const mk = key.slice(0, sep), md = key.slice(sep + 1);
     let count = 0;
-    for (const p of players.values()) if (p.mapKey === key) count++;
-    while (count < BOT_TARGET) { createBot(key); count++; }
+    for (const p of players.values()) if (p.mapKey === mk && (p.modeKey || 'ffa') === md) count++;
+    while (count < BOT_TARGET) { createBot(mk, md); count++; }
   }
 }
 
@@ -291,7 +333,7 @@ function botThink(p) {
   // acquire nearest visible alive opponent
   let target = null, targetDist = Infinity;
   for (const q of players.values()) {
-    if (q === p || q.dead || q.mapKey !== p.mapKey) continue;
+    if (q === p || q.dead || !isEnemy(p, q)) continue; // same lobby only; in Teams, opposing team only (friendly fire off)
     const dx = q.pos.x - p.pos.x, dy = (q.pos.y + 1.1) - eye.y, dz = q.pos.z - p.pos.z;
     const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (dist > 70 || dist >= targetDist) continue;
@@ -601,7 +643,7 @@ function shoot(p) {
   }
   let bestP = null, bestT = wallT, bestHead = false;
   for (const q of players.values()) {
-    if (q === p || q.dead || q.mapKey !== p.mapKey) continue;
+    if (q === p || q.dead || !isEnemy(p, q)) continue; // same lobby only; in Teams, opposing team only (friendly fire off)
     historyPos(q, atTime, _hp);
     const t = rayVsAABB(origin, dir,
       _hp.x - PLAYER_R, _hp.y, _hp.z - PLAYER_R,
@@ -687,34 +729,35 @@ function playerRow(p) {
     dead: !!p.dead,
     ads: !!p.ads,
     crouch: !!p.crouch,
+    team: p.modeKey === 'teams' ? (p.team === 1 ? 1 : 0) : -1,
   };
 }
 
 // Per-connection state: each conn only ever receives rows/events for
-// its own map (conn.mapKey), so no cross-map ghosts or killfeed leak.
-// Event map = subject player's current map (spawn/respawn: ev.id;
+// its own lobby (map + mode), so no cross-map/mode ghosts or killfeed leak.
+// Event lobby = subject player's current lobby (spawn/respawn: ev.id;
 // hit/kill: shooter ev.by); events whose actor is already gone drop.
-function eventMapKey(ev) {
+function eventLobbyKey(ev) {
   const id = ev.k === 'hit' || ev.k === 'kill' ? ev.by : ev.id;
   const pp = players.get(id);
-  return pp ? pp.mapKey : null;
+  return pp ? lobbyKey(pp.mapKey, pp.modeKey) : null;
 }
 function broadcastState() {
-  const rowsByMap = {};
+  const rowsByLobby = {};
   for (const p of players.values()) {
-    const k = p.mapKey || 'factory9';
-    (rowsByMap[k] || (rowsByMap[k] = [])).push(playerRow(p));
+    const k = lobbyKey(p.mapKey, p.modeKey);
+    (rowsByLobby[k] || (rowsByLobby[k] = [])).push(playerRow(p));
   }
   const evs = pendingEvents;
   pendingEvents = [];
-  const msgByMap = {};
+  const msgByLobby = {};
   for (const conn of conns) {
     if (!conn.joined || conn.cleaned) continue;
-    const k = conn.mapKey || 'factory9';
-    if (!msgByMap[k]) {
-      msgByMap[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByMap[k] || [], events: evs.filter((ev) => eventMapKey(ev) === k) });
+    const k = lobbyKey(conn.mapKey, conn.modeKey);
+    if (!msgByLobby[k]) {
+      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], events: evs.filter((ev) => eventLobbyKey(ev) === k) });
     }
-    sendText(conn, msgByMap[k]);
+    sendText(conn, msgByLobby[k]);
   }
 }
 
@@ -862,24 +905,25 @@ function onMessage(conn, payload) {
     if (conn.joined) return;
     conn.joined = true;
     conn.mapKey = resolveMapKey(msg.map);
+    conn.modeKey = resolveModeKey(msg.mode);
     const humans = [...players.values()].filter(p => !p.isBot).length;
     if (humans >= MAX_PLAYERS) {
-      conn.spectator = true; // spectators still receive their map's state broadcasts
+      conn.spectator = true; // spectators still receive their lobby's state broadcasts
       sendText(conn, JSON.stringify({ t: 'welcome', id: 0, map: MAPS_REG[conn.mapKey].welcome }));
       return;
     }
-    // humans displace a bot on their own map so that map stays filled
-    // to BOT_TARGET; other maps' bots are untouched
-    let onMap = 0;
-    for (const p of players.values()) if (p.mapKey === conn.mapKey) onMap++;
-    if (onMap >= BOT_TARGET) {
+    // humans displace a bot on their own lobby so that lobby stays filled
+    // to BOT_TARGET; other lobbies' bots are untouched
+    let onLobby = 0;
+    for (const p of players.values()) if (p.mapKey === conn.mapKey && (p.modeKey || 'ffa') === conn.modeKey) onLobby++;
+    if (onLobby >= BOT_TARGET) {
       let victim = null;
-      for (const p of players.values()) if (p.isBot && p.mapKey === conn.mapKey && (!victim || p.id > victim.id)) victim = p;
+      for (const p of players.values()) if (p.isBot && p.mapKey === conn.mapKey && (p.modeKey || 'ffa') === conn.modeKey && (!victim || p.id > victim.id)) victim = p;
       if (victim) players.delete(victim.id);
     }
     let name = typeof msg.name === 'string' ? msg.name.trim().slice(0, 24) : '';
     if (!name) name = 'Player';
-    const p = makePlayer(name, false, conn.mapKey);
+    const p = makePlayer(name, false, conn.mapKey, conn.modeKey);
     p.sock = conn;
     conn.playerId = p.id;
     pendingEvents.push({ k: 'spawn', id: p.id });
@@ -944,7 +988,7 @@ server.on('upgrade', (req, socket, head) => {
       'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n');
     const conn = {
       socket, buffer: Buffer.alloc(0), frags: null, fragOpcode: 0,
-      joined: false, spectator: false, playerId: null, mapKey: 'factory9',
+      joined: false, spectator: false, playerId: null, mapKey: 'factory9', modeKey: 'ffa',
       cleaned: false, lastPongAt: Date.now(),
     };
     conns.add(conn);
