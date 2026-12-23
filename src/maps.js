@@ -91,8 +91,7 @@ function courtyard() {
   tower(L, -22, -22, 6, 5, T.BRICK); tower(L, 22, 22, 6, 5, T.BRICK);
   tower(L, 22, -22, 6, 5, T.BRICK); tower(L, -22, 22, 6, 5, T.BRICK);
   stairs(L, -18.5, -22, 'x-', 10, T.CONCRETE); stairs(L, 18.5, 22, 'x+', 10, T.CONCRETE);
-  wall(L, 0, -15, 20, 3, 'x', T.BRICK); B(L, -6, 0, -15, 0.5, 0.01, 0.01, T.BRICK); // (gap handled below by segment replace)
-  L.pop(); // remove full wall, rebuild as two segments with center gap
+  // north mid-wall built as two segments with a centre arch gap (below)
   B(L, -6.5, 0, -15, 7, 3, 0.6, T.BRICK); B(L, 6.5, 0, -15, 7, 3, 0.6, T.BRICK); B(L, 0, 2.2, -15, 6, 0.8, 0.6, T.TRACE || T.TRIM);
   B(L, -6.5, 0, 15, 7, 3, 0.6, T.BRICK); B(L, 6.5, 0, 15, 7, 3, 0.6, T.BRICK); B(L, 0, 2.2, 15, 6, 0.8, 0.6, T.TRIM);
   B(L, -15, 0, -6.5, 0.6, 3, 7, T.BRICK); B(L, -15, 0, 6.5, 0.6, 3, 7, T.BRICK); B(L, -15, 2.2, 0, 0.6, 0.8, 6, T.TRIM);
