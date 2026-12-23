@@ -967,7 +967,7 @@ class Sfx {
 
 /* ===== src/net.js ===== */
 // Klunker wire client. Protocol (exact):
-//  C->S {t:'join',name} | {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads} | {t:'ping',ts}
+//  C->S {t:'join',name,map?} | {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads} | {t:'ping',ts}
 //  S->C {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch}],events:[{k:'hit'|'kill'|'spawn'|'despawn',...}]}
 //     | {t:'welcome',id,map}
 // Own player: prediction locally, server state snaps x/y/z/yaw on reconcile.
@@ -977,7 +977,7 @@ class NetClient {
   constructor(url, handlers) {
     this.url = url; this.h = handlers || {};
     this.ws = null; this.open = false;
-    this.myId = null; this.welcomeMap = null;
+    this.myId = null; this.welcomeMap = null; this.mapSlug = null;
     this.lastStateAt = 0; this.lastStatePlayers = 0; this.lastTick = -1;
     this.stateFresh = false;
     this.pingMs = null; this._pingSent = new Map();
@@ -985,13 +985,20 @@ class NetClient {
     this.buffers = new Map(); // id -> [{t,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,name}]
     this.latest = new Map();  // id -> player object (authoritative snapshot fields)
   }
-  connect(name) {
+  // map: slug string ('factory9'|'courtyard'|'pit') or {map: slug}. Omitted/null
+  // reuses the slug from the last connect() (reconnect-safe); never given -> no
+  // map field is sent and the server defaults (factory9). Backward compatible.
+  connect(name, map) {
     this.name = name;
+    const slug = (map && typeof map === 'object') ? map.map : map;
+    if (typeof slug === 'string' && slug) this.mapSlug = slug;
     try { this.ws = new WebSocket(this.url); } catch (e) { this._status(); return; }
     const ws = this.ws;
     ws.onopen = () => {
       this.open = true;
-      try { ws.send(JSON.stringify({ t: 'join', name: this.name || 'Player' })); } catch (e) {}
+      const join = { t: 'join', name: this.name || 'Player' };
+      if (this.mapSlug) join.map = this.mapSlug;
+      try { ws.send(JSON.stringify(join)); } catch (e) {}
       this._pingLoop();
       this._status();
     };
@@ -1338,6 +1345,21 @@ const net = new NetClient(serverUrl, {
 });
 let netConnectedOnce = false;
 
+// Map slug sent on join, by lobby index: MAPS[0]=Factory 9, [1]=Courtyard, [2]=The Pit.
+const MAP_SLUGS = ['factory9', 'courtyard', 'pit'];
+function mapSlugForIdx(i) { return MAP_SLUGS[clamp(i, 0, MAPS.length - 1)] || 'factory9'; }
+function normMapName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+// Welcome/legacy/server map names or slugs -> local MAPS index, or -1.
+function matchMapIdx(nameOrSlug) {
+  const n = normMapName(nameOrSlug);
+  if (!n) return -1;
+  const alias = { factory9: 0, factory: 0, courtyard: 1, pit: 2, thepit: 2, arena: 2 };
+  if (n in alias) return alias[n];
+  const exact = MAPS.findIndex(mp => normMapName(mp.name) === n);
+  if (exact >= 0) return exact;
+  return MAPS.findIndex(mp => { const mn = normMapName(mp.name); return mn && (n.includes(mn) || mn.includes(n)); });
+}
+
 function adoptServerMap(wm) {
   // Server is authoritative for the online map: render its exact boxes.
   const raw = wm.boxes.filter(b => b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z) && Number.isFinite(b.sx) && Number.isFinite(b.sy) && Number.isFinite(b.sz));
@@ -1346,15 +1368,24 @@ function adoptServerMap(wm) {
     tile: (b.y + b.sy / 2 <= 0.05) ? 1 : (b.sx <= 1 || b.sz <= 1) ? 2 : (b.sx < 2 && b.sy < 2 && b.sz < 2) ? 5 : 0, tint: [1, 1, 1] }));
   let minX = 1e9, maxX = -1e9, minZ = 1e9, maxZ = -1e9;
   for (const b of boxes) { minX = Math.min(minX, b.x - b.sx / 2); maxX = Math.max(maxX, b.x + b.sx / 2); minZ = Math.min(minZ, b.z - b.sz / 2); maxZ = Math.max(maxZ, b.z + b.sz / 2); }
-  const src = MAPS[0];
+  // Match the server map to a local MAPS entry by normalized name first, then by
+  // unique box count (93/79/110). The matched entry supplies sky/waypoints/name;
+  // the server boxes above remain the rendered geometry/collision.
+  let mapIdx = matchMapIdx(wm.name);
+  if (mapIdx < 0) {
+    const byCount = MAPS.map((mp, i) => mp.boxes.length === boxes.length ? i : -1).filter(i => i >= 0);
+    if (byCount.length === 1) mapIdx = byCount[0];
+  }
+  const src = MAPS[mapIdx >= 0 ? mapIdx : 0];
   const spawns = (Array.isArray(wm.spawns) && wm.spawns.length) ? wm.spawns.map(s => ({ x: s.x, y: s.y || 0, z: s.z, yaw: Number.isFinite(s.yaw) ? s.yaw : Math.atan2(-s.x, -s.z) })) : src.spawns;
-  const obj = { name: wm.name || src.name, boxes, bounds: { minX, maxX, minZ, maxZ }, sky: src.sky, spawns, waypoints: src.waypoints };
+  const obj = { name: mapIdx >= 0 ? src.name : (wm.name || src.name), boxes, bounds: { minX, maxX, minZ, maxZ }, sky: src.sky, spawns, waypoints: src.waypoints };
   prepareMap(obj);
-  G.map = obj; G.mapIdx = 0;
+  G.map = obj; G.mapIdx = mapIdx >= 0 ? mapIdx : 0; G.selMap = G.mapIdx;
   renderer.setStaticBoxes(obj.boxes);
   renderer.setSky(obj.sky);
   buildMinimap();
   $('maptag').textContent = obj.name.toUpperCase();
+  try { updateModeBadge(); } catch (e) {}
   if (G.state === 'playing') resetMatch(false);
   return true;
 }
@@ -1362,8 +1393,7 @@ function handleWelcome(m) {
   if (m && m.map && typeof m.map === 'object' && Array.isArray(m.map.boxes) && m.map.boxes.length) { adoptServerMap(m.map); netConnectedOnce = true; return; }
   // Server-chosen map: adopt only if it names one of ours (else keep lobby choice).
   if (m && typeof m.map === 'string') {
-    const s = m.map.toLowerCase();
-    const idx = MAPS.findIndex(mp => mp.name.toLowerCase() === s || s.includes(mp.name.toLowerCase().split(' ')[0]));
+    const idx = matchMapIdx(m.map);
     if (idx >= 0 && idx !== G.mapIdx && !G.started) loadMap(idx);
     else if (idx >= 0 && idx !== G.mapIdx && G.started && !netConnectedOnce) loadMap(idx);
   } else if (typeof (m && m.map) === 'number' && m.map !== G.mapIdx) loadMap(clamp(m.map, 0, MAPS.length - 1));
@@ -2016,9 +2046,9 @@ function startGame() {
   }
   // net: connect (silent fallback to bots on any failure — badge tells the truth)
   if (!netConnectedOnce && !params.has('offline')) {
-    try { net.connect(name); } catch (e) {}
+    try { net.connect(name, mapSlugForIdx(G.selMap)); } catch (e) {}
   } else if (netConnectedOnce && net.ws && net.ws.readyState !== 1) {
-    try { net.connect(name); } catch (e) {}
+    try { net.connect(name, mapSlugForIdx(G.selMap)); } catch (e) {}
   }
 }
 G.h = { onNetMode: () => {} };
@@ -2062,15 +2092,17 @@ function updateSlots() {
   WEAPONS.forEach((w, i) => { const el = $('slot' + i); if (el) el.classList.toggle('on', G.player.wpn === i); });
 }
 function updateModeBadge() {
+  const activeMapName = (G.map && G.map.name) || (MAPS[G.mapIdx] && MAPS[G.mapIdx].name) || '';
+  if (activeMapName) $('maptag').textContent = activeMapName.toUpperCase();
   const st = net.getStatus();
   const connecting = net.open && !st.live;
   let text, live = false;
-  if (st.live) { live = true; text = `LIVE MULTIPLAYER — ${st.players} PLAYER${st.players === 1 ? '' : 'S'}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}`; }
+  if (st.live) { live = true; text = `LIVE MULTIPLAYER — ${st.players} PLAYER${st.players === 1 ? '' : 'S'}${activeMapName ? ' · ' + activeMapName.toUpperCase() : ''}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}`; }
   else if (connecting) text = 'CONNECTING… (BOTS UNTIL SERVER STATE)';
   else text = 'BOTS ONLY — OFFLINE MATCH';
   hud.modebadgeText.textContent = text;
   hud.modebadge.classList.toggle('live', live);
-  hud.hudmode.innerHTML = `<span class="pulse"></span>${st.live ? `LIVE · ${st.players} PLAYERS${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}` : connecting ? 'CONNECTING…' : 'BOTS ONLY'}`;
+  hud.hudmode.innerHTML = `<span class="pulse"></span>${st.live ? `LIVE · ${st.players} PLAYERS${activeMapName ? ' · ' + activeMapName.toUpperCase() : ''}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}` : connecting ? 'CONNECTING…' : 'BOTS ONLY'}`;
   hud.hudmode.className = st.live ? 'live' : 'bots';
 }
 function refreshScoreboard() {
@@ -2644,7 +2676,7 @@ if (params.has('evidence')) {
   G.locked = true;
   $('lobby').classList.add('hidden');
   $('hud').classList.remove('hidden');
-  if (!params.has('offline')) { try { net.connect(G.player.name); } catch (e) {} }
+  if (!params.has('offline')) { try { net.connect(G.player.name, mapSlugForIdx(G.selMap)); } catch (e) {} }
 } else if (G.demo || params.has('auto')) {
   // headless evidence path: skip lobby, no pointer lock, demo camera + gunner
   G.demo = true;
@@ -2653,7 +2685,7 @@ if (params.has('evidence')) {
   pl_refreshSlots();
   $('lobby').classList.add('hidden');
   $('hud').classList.remove('hidden');
-  if (!params.has('offline')) { try { net.connect(G.player.name); } catch (e) {} }
+  if (!params.has('offline')) { try { net.connect(G.player.name, mapSlugForIdx(G.selMap)); } catch (e) {} }
 } else if (params.has('rig')) {
   runRig();
 }
