@@ -1,5 +1,5 @@
 // Klunker wire client. Protocol (exact):
-//  C->S {t:'join',name} | {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads} | {t:'ping',ts}
+//  C->S {t:'join',name,map?} | {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads} | {t:'ping',ts}
 //  S->C {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch}],events:[{k:'hit'|'kill'|'spawn'|'despawn',...}]}
 //     | {t:'welcome',id,map}
 // Own player: prediction locally, server state snaps x/y/z/yaw on reconcile.
@@ -9,7 +9,7 @@ export class NetClient {
   constructor(url, handlers) {
     this.url = url; this.h = handlers || {};
     this.ws = null; this.open = false;
-    this.myId = null; this.welcomeMap = null;
+    this.myId = null; this.welcomeMap = null; this.mapSlug = null;
     this.lastStateAt = 0; this.lastStatePlayers = 0; this.lastTick = -1;
     this.stateFresh = false;
     this.pingMs = null; this._pingSent = new Map();
@@ -17,13 +17,20 @@ export class NetClient {
     this.buffers = new Map(); // id -> [{t,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,name}]
     this.latest = new Map();  // id -> player object (authoritative snapshot fields)
   }
-  connect(name) {
+  // map: slug string ('factory9'|'courtyard'|'pit') or {map: slug}. Omitted/null
+  // reuses the slug from the last connect() (reconnect-safe); never given -> no
+  // map field is sent and the server defaults (factory9). Backward compatible.
+  connect(name, map) {
     this.name = name;
+    const slug = (map && typeof map === 'object') ? map.map : map;
+    if (typeof slug === 'string' && slug) this.mapSlug = slug;
     try { this.ws = new WebSocket(this.url); } catch (e) { this._status(); return; }
     const ws = this.ws;
     ws.onopen = () => {
       this.open = true;
-      try { ws.send(JSON.stringify({ t: 'join', name: this.name || 'Player' })); } catch (e) {}
+      const join = { t: 'join', name: this.name || 'Player' };
+      if (this.mapSlug) join.map = this.mapSlug;
+      try { ws.send(JSON.stringify(join)); } catch (e) {}
       this._pingLoop();
       this._status();
     };
