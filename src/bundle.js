@@ -1024,7 +1024,7 @@ class NetClient {
   constructor(url, handlers) {
     this.url = url; this.h = handlers || {};
     this.ws = null; this.open = false;
-    this.myId = null; this.welcomeMap = null; this.mapSlug = null;
+    this.myId = null; this.welcomeMap = null; this.mapSlug = null; this.modeKey = 'ffa'; this._modeGiven = false;
     this.lastStateAt = 0; this.lastStatePlayers = 0; this.lastTick = -1;
     this.stateFresh = false;
     this.pingMs = null; this._pingSent = new Map();
@@ -1032,19 +1032,28 @@ class NetClient {
     this.buffers = new Map(); // id -> [{t,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,name}]
     this.latest = new Map();  // id -> player object (authoritative snapshot fields)
   }
-  // map: slug string ('factory9'|'courtyard'|'pit') or {map: slug}. Omitted/null
-  // reuses the slug from the last connect() (reconnect-safe); never given -> no
-  // map field is sent and the server defaults (factory9). Backward compatible.
-  connect(name, map) {
+  // map: slug string ('factory9'|'courtyard'|'pit'|'fourcorners') or {map: slug, mode}.
+  // mode: 'ffa' | 'teams' (aliases team/tdm), as 3rd arg or object field.
+  // Omitted/null reuses the last connect() values (reconnect-safe); never given
+  // -> no mode field is sent and the server defaults (ffa). Backward compatible.
+  connect(name, map, mode) {
     this.name = name;
-    const slug = (map && typeof map === 'object') ? map.map : map;
+    let slug, md;
+    if (map && typeof map === 'object') { slug = map.map; md = map.mode; } else { slug = map; }
+    if (mode !== undefined) md = mode;
     if (typeof slug === 'string' && slug) this.mapSlug = slug;
+    if (typeof md === 'string' && md) {
+      this._modeGiven = true;
+      const n = md.trim().toLowerCase().replace(/[\s_-]+/g, '');
+      this.modeKey = (n === 'teams' || n === 'team' || n === 'tdm') ? 'teams' : 'ffa';
+    }
     try { this.ws = new WebSocket(this.url); } catch (e) { this._status(); return; }
     const ws = this.ws;
     ws.onopen = () => {
       this.open = true;
       const join = { t: 'join', name: this.name || 'Player' };
       if (this.mapSlug) join.map = this.mapSlug;
+      if (this._modeGiven) join.mode = this.modeKey;
       try { ws.send(JSON.stringify(join)); } catch (e) {}
       this._pingLoop();
       this._status();
@@ -1102,7 +1111,7 @@ class NetClient {
         this.latest.set(p.id, p);
         let buf = this.buffers.get(p.id);
         if (!buf) { buf = []; this.buffers.set(p.id, buf); }
-        buf.push({ t: now, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, hp: p.hp, wpn: p.wpn, dead: p.dead, ads: p.ads, crouch: p.crouch, name: p.name });
+        buf.push({ t: now, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, hp: p.hp, wpn: p.wpn, dead: p.dead, ads: p.ads, crouch: p.crouch, name: p.name, team: Number.isFinite(p.team) ? p.team : -1 });
         while (buf.length > 24) buf.shift();
       }
       for (const [id, buf] of Array.from(this.buffers.entries())) {
@@ -1155,7 +1164,7 @@ class NetClient {
     while (dy < -Math.PI) dy += Math.PI * 2;
     out.yaw = a.yaw + dy * f;
     out.pitch = a.pitch + (b.pitch - a.pitch) * f;
-    out.hp = b.hp; out.wpn = b.wpn; out.dead = b.dead; out.ads = b.ads; out.crouch = b.crouch; out.name = b.name;
+    out.hp = b.hp; out.wpn = b.wpn; out.dead = b.dead; out.ads = b.ads; out.crouch = b.crouch; out.name = b.name; out.team = Number.isFinite(b.team) ? b.team : -1;
     return true;
   }
 }
@@ -1210,6 +1219,7 @@ function makeEntity(id, name, isBot) {
     pos: { x: 0, y: 0, z: 0 }, vel: { x: 0, y: 0, z: 0 },
     yaw: 0, pitch: 0, hp: 100, alive: true, kills: 0, deaths: 0,
     wpn: 0, ammo: WEAPONS[0].mag, reloadingUntil: 0, nextShotAt: 0, burstLeft: 0,
+    team: -1,
     grounded: false, crouchHeld: false, prevCrouchHeld: false, sliding: false, slideT: 0,
     eyeH: PHYS.EYE, phase: 0, flashT: -9, spawnProtUntil: 0, respawnAt: 0, lastHurtAt: -9, lastFiredAt: -9,
     // bot brain
@@ -1371,6 +1381,7 @@ window.addEventListener('error', (e) => { errors.push(String(e.message || e.type
 const G = {
   state: 'lobby', // lobby | playing
   time: 0, mapIdx: clamp(parseInt(params.get('map') || '0', 10) || 0, 0, MAPS.length - 1),
+  selMode: (/^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0), myTeam: -1,
   map: null, player: makeEntity('me', 'Player', false), bots: [], remotes: new Map(),
   netMode: false, netStaleSince: 0, demo: params.has('auto') || params.has('autostart') || params.has('demo'),
   locked: false, started: false, fpsOn: params.has('fps'), scoreboardOn: false,
@@ -1395,6 +1406,8 @@ let netConnectedOnce = false;
 // Map slug sent on join, by lobby index: MAPS[0]=Factory 9, [1]=Courtyard, [2]=The Pit, [3]=Four Corners.
 const MAP_SLUGS = ['factory9', 'courtyard', 'pit', 'fourcorners'];
 function mapSlugForIdx(i) { return MAP_SLUGS[clamp(i, 0, MAPS.length - 1)] || 'factory9'; }
+const MODES = [{ key: 'ffa', name: 'FREE FOR ALL' }, { key: 'teams', name: 'TEAMS' }];
+function modeKeyForIdx(i) { return MODES[clamp(i | 0, 0, MODES.length - 1)].key; }
 function normMapName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
 // Welcome/legacy/server map names or slugs -> local MAPS index, or -1.
 function matchMapIdx(nameOrSlug) {
@@ -1460,6 +1473,7 @@ function handleState(m) {
   const me = net.ownFromState(m);
   const pl = G.player;
   if (me) {
+    pl.team = Number.isFinite(me.team) ? me.team : -1; G.myTeam = pl.team;
     if (me.dead) { pl.alive = false; pl.hp = 0; }
     else {
       if (!pl.alive) { pl.alive = true; }
@@ -2026,6 +2040,7 @@ function clearFx() {
 
 // ---------------- lobby ----------------
 G.selMap = G.mapIdx; G.selWeapon = clamp(parseInt(params.get('weapon') || '0', 10) || 0, 0, 3);
+G.selMode = (/^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0);
 function buildLobby() {
   const mapWrap = $('mapcards'); mapWrap.innerHTML = '';
   const arts = [
@@ -2046,6 +2061,22 @@ function buildLobby() {
     });
     mapWrap.appendChild(btn);
   });
+  const modeWrap = document.getElementById('modecards');
+  if (modeWrap) {
+    modeWrap.innerHTML = '';
+    MODES.forEach((m, i) => {
+      const btn = document.createElement('button');
+      btn.className = 'selcard' + (i === G.selMode ? ' on' : '');
+      btn.innerHTML = `<h4>${m.name}</h4><p>${['Everyone for themselves. Four weapons, zero allies.', 'Red vs Blue with bots filling every lobby. Friendly fire off.'][i]}</p>`;
+      btn.addEventListener('click', () => {
+        G.selMode = i;
+        [...modeWrap.children].forEach((c, j) => c.classList.toggle('on', j === i));
+        sfx.ensure(); sfx.ui();
+        try { updateModeBadge(); } catch (e) {}
+      });
+      modeWrap.appendChild(btn);
+    });
+  }
   const wpnWrap = $('wpncards'); wpnWrap.innerHTML = '';
   WEAPONS.forEach((w, i) => {
     const btn = document.createElement('button');
@@ -2094,9 +2125,9 @@ function startGame() {
   }
   // net: connect (silent fallback to bots on any failure — badge tells the truth)
   if (!netConnectedOnce && !params.has('offline')) {
-    try { net.connect(name, mapSlugForIdx(G.selMap)); } catch (e) {}
+    try { net.connect(name, { map: mapSlugForIdx(G.selMap), mode: modeKeyForIdx(G.selMode) }); } catch (e) {}
   } else if (netConnectedOnce && net.ws && net.ws.readyState !== 1) {
-    try { net.connect(name, mapSlugForIdx(G.selMap)); } catch (e) {}
+    try { net.connect(name, { map: mapSlugForIdx(G.selMap), mode: modeKeyForIdx(G.selMode) }); } catch (e) {}
   }
 }
 G.h = { onNetMode: () => {} };
@@ -2144,13 +2175,14 @@ function updateModeBadge() {
   if (activeMapName) $('maptag').textContent = activeMapName.toUpperCase();
   const st = net.getStatus();
   const connecting = net.open && !st.live;
+  const modeName = modeKeyForIdx(G.selMode) === 'teams' ? ('TEAMS' + (G.myTeam === 0 ? ' · RED' : G.myTeam === 1 ? ' · BLUE' : '')) : 'FREE FOR ALL';
   let text, live = false;
-  if (st.live) { live = true; text = `LIVE MULTIPLAYER — ${st.players} PLAYER${st.players === 1 ? '' : 'S'}${activeMapName ? ' · ' + activeMapName.toUpperCase() : ''}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}`; }
+  if (st.live) { live = true; text = `LIVE MULTIPLAYER — ${st.players} PLAYER${st.players === 1 ? '' : 'S'}${activeMapName ? ' · ' + activeMapName.toUpperCase() : ''} · ${modeName}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}`; }
   else if (connecting) text = 'CONNECTING… (BOTS UNTIL SERVER STATE)';
   else text = 'BOTS ONLY — OFFLINE MATCH';
   hud.modebadgeText.textContent = text;
   hud.modebadge.classList.toggle('live', live);
-  hud.hudmode.innerHTML = `<span class="pulse"></span>${st.live ? `LIVE · ${st.players} PLAYERS${activeMapName ? ' · ' + activeMapName.toUpperCase() : ''}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}` : connecting ? 'CONNECTING…' : 'BOTS ONLY'}`;
+  hud.hudmode.innerHTML = `<span class="pulse"></span>${st.live ? `LIVE · ${st.players} PLAYERS${activeMapName ? ' · ' + activeMapName.toUpperCase() : ''} · ${modeName}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}` : connecting ? 'CONNECTING…' : 'BOTS ONLY'}`;
   hud.hudmode.className = st.live ? 'live' : 'bots';
 }
 function refreshScoreboard() {
@@ -2158,14 +2190,15 @@ function refreshScoreboard() {
   if (G.netMode) {
     rows = [];
     const me = net.latest.get(net.myId);
-    rows.push({ name: G.player.name + ' (you)', k: G.player.kills, d: G.player.deaths, hp: G.player.alive ? Math.round(G.player.hp) : 0, ping: net.pingMs !== null ? net.pingMs + '' : '--', me: true, dead: !G.player.alive });
-    for (const [id, e] of G.remotes) rows.push({ name: e.name, k: e.kills || 0, d: e.deaths || 0, hp: e.alive ? Math.round(e.hp) : 0, ping: '--', me: false, dead: !e.alive });
+    rows.push({ name: G.player.name + ' (you)', team: Number.isFinite(G.myTeam) ? G.myTeam : -1, k: G.player.kills, d: G.player.deaths, hp: G.player.alive ? Math.round(G.player.hp) : 0, ping: net.pingMs !== null ? net.pingMs + '' : '--', me: true, dead: !G.player.alive });
+    for (const [id, e] of G.remotes) rows.push({ name: e.name, team: Number.isFinite(e.team) ? e.team : -1, k: e.kills || 0, d: e.deaths || 0, hp: e.alive ? Math.round(e.hp) : 0, ping: '--', me: false, dead: !e.alive });
   } else {
-    rows = [{ name: G.player.name, k: G.player.kills, d: G.player.deaths, hp: G.player.alive ? Math.round(G.player.hp) : 0, ping: '--', me: true, dead: !G.player.alive }]
-      .concat(G.bots.map(b => ({ name: b.name, k: b.kills, d: b.deaths, hp: b.alive ? Math.round(b.hp) : 0, ping: '--', me: false, dead: !b.alive })));
+    rows = [{ name: G.player.name, team: -1, k: G.player.kills, d: G.player.deaths, hp: G.player.alive ? Math.round(G.player.hp) : 0, ping: '--', me: true, dead: !G.player.alive }]
+      .concat(G.bots.map(b => ({ name: b.name, team: -1, k: b.kills, d: b.deaths, hp: b.alive ? Math.round(b.hp) : 0, ping: '--', me: false, dead: !b.alive })));
   }
-  rows.sort((a, b) => b.k - a.k || a.d - b.d);
-  hud.scorebody.innerHTML = rows.map(r => `<tr class="${r.me ? 'me' : ''} ${r.dead ? 'dead' : ''}"><td>${esc(r.name)}</td><td>${r.k}</td><td>${r.d}</td><td>${r.hp}</td><td>${r.ping}</td></tr>`).join('');
+  if (modeKeyForIdx(G.selMode) === 'teams') rows.sort((a, b) => ((a.team < 0 ? 2 : a.team) - (b.team < 0 ? 2 : b.team)) || b.k - a.k || a.d - b.d);
+  else rows.sort((a, b) => b.k - a.k || a.d - b.d);
+  hud.scorebody.innerHTML = rows.map(r => `<tr class="${r.me ? 'me' : ''} ${r.dead ? 'dead' : ''}"><td>${esc(r.name)}</td><td>${r.team === 0 ? 'RED' : r.team === 1 ? 'BLUE' : '—'}</td><td>${r.k}</td><td>${r.d}</td><td>${r.hp}</td><td>${r.ping}</td></tr>`).join('');
 }
 
 // minimap (pre-rendered static layer per map)
@@ -2195,7 +2228,9 @@ function drawMinimap() {
   g.drawImage(mmStatic, 0, 0);
   const pt = (x, z) => [v.ox + (x - v.minX) * v.scale, v.oy + (z - v.minZ) * v.scale];
   const dot = (x, z, col, r) => { const p = pt(x, z); g.fillStyle = col; g.beginPath(); g.arc(p[0], p[1], r, 0, 7); g.fill(); };
-  if (G.netMode) { for (const e of G.remotes.values()) if (e.alive) dot(e.pos.x, e.pos.z, '#ff5348', 3); }
+  const teamsOn = modeKeyForIdx(G.selMode) === 'teams';
+  const dotCol = (tm) => teamsOn ? (tm === 0 ? '#ff5348' : tm === 1 ? '#4da3ff' : '#ffffff') : '#ff5348';
+  if (G.netMode) { for (const e of G.remotes.values()) if (e.alive) dot(e.pos.x, e.pos.z, dotCol(e.team), 3); }
   else for (const b of G.bots) if (b.alive) dot(b.pos.x, b.pos.z, '#ff5348', 3);
   const me = G.player, p = pt(me.pos.x, me.pos.z);
   g.save(); g.translate(p[0], p[1]); g.rotate(-G.yaw + Math.PI);
@@ -2422,6 +2457,7 @@ function frame(now) {
         e.pos.x = out.x; e.pos.y = out.y; e.pos.z = out.z;
         e.yaw = out.yaw; e.pitch = out.pitch; e.hp = out.hp; e.wpn = out.wpn || 0;
         e.alive = !out.dead; e.name = out.name || e.name;
+        e.team = Number.isFinite(p.team) ? p.team : (Number.isFinite(out.team) ? out.team : -1);
         e.eyeH = out.crouch ? PHYS.EYE_CROUCH : PHYS.EYE;
         const spd = Math.hypot(out.x - (e._lx || out.x), out.z - (e._lz || out.z));
         e.phase += spd * 2.2; e._lx = out.x; e._lz = out.z;
@@ -2724,7 +2760,7 @@ if (params.has('evidence')) {
   G.locked = true;
   $('lobby').classList.add('hidden');
   $('hud').classList.remove('hidden');
-  if (!params.has('offline')) { try { net.connect(G.player.name, mapSlugForIdx(G.selMap)); } catch (e) {} }
+  if (!params.has('offline')) { try { net.connect(G.player.name, { map: mapSlugForIdx(G.selMap), mode: modeKeyForIdx(G.selMode) }); } catch (e) {} }
 } else if (G.demo || params.has('auto')) {
   // headless evidence path: skip lobby, no pointer lock, demo camera + gunner
   G.demo = true;
@@ -2733,7 +2769,7 @@ if (params.has('evidence')) {
   pl_refreshSlots();
   $('lobby').classList.add('hidden');
   $('hud').classList.remove('hidden');
-  if (!params.has('offline')) { try { net.connect(G.player.name, mapSlugForIdx(G.selMap)); } catch (e) {} }
+  if (!params.has('offline')) { try { net.connect(G.player.name, { map: mapSlugForIdx(G.selMap), mode: modeKeyForIdx(G.selMode) }); } catch (e) {} }
 } else if (params.has('rig')) {
   runRig();
 }
