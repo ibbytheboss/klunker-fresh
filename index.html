@@ -95,6 +95,7 @@
   .rowlabel{font-size:11px;font-weight:800;letter-spacing:.22em;color:var(--dim);margin:15px 0 8px}
   .cards{display:grid;gap:12px}
   #mapcards{grid-template-columns:repeat(3,1fr)}
+  #modecards{grid-template-columns:repeat(2,1fr)}
   #wpncards{grid-template-columns:repeat(4,1fr)}
   .selcard{border:1px solid var(--line);border-radius:14px;padding:14px 15px;background:rgba(255,255,255,.03);text-align:left;transition:border-color .12s,background .12s,transform .12s}
   .selcard:hover{transform:translateY(-2px);border-color:rgba(255,255,255,.32)}
@@ -118,7 +119,7 @@
   #pause .box{text-align:center}
   #pause h2{font-size:32px;font-weight:900;margin-bottom:6px}
   #pause p{color:var(--dim);font-weight:600}
-  @media (max-width:780px){#mapcards{grid-template-columns:1fr}#wpncards{grid-template-columns:1fr 1fr}.logo h1{font-size:34px}#scoreboard{min-width:90vw}}
+  @media (max-width:780px){#mapcards,#modecards{grid-template-columns:1fr}#wpncards{grid-template-columns:1fr 1fr}.logo h1{font-size:34px}#scoreboard{min-width:90vw}}
   @media (max-height:800px){
     #lobby .card{padding:16px 22px 14px}
     .logo h1{font-size:32px}
@@ -160,7 +161,7 @@
   <div id="center-msg" class="hidden"></div>
   <div id="scoreboard" class="hidden">
     <h3>KLUNKER SCOREBOARD</h3>
-    <table><thead><tr><th>PLAYER</th><th>K</th><th>D</th><th>HP</th><th>PING</th></tr></thead><tbody id="scorebody"></tbody></table>
+    <table><thead><tr><th>PLAYER</th><th>TEAM</th><th>K</th><th>D</th><th>HP</th><th>PING</th></tr></thead><tbody id="scorebody"></tbody></table>
   </div>
 </div>
 
@@ -181,6 +182,8 @@
     </div>
     <div class="rowlabel">MAP</div>
     <div id="mapcards" class="cards"></div>
+    <div class="rowlabel">MODE</div>
+    <div id="modecards" class="cards"></div>
     <div class="rowlabel">WEAPON (SWITCH ANYTIME WITH 1–4)</div>
     <div id="wpncards" class="cards"></div>
     <div id="name-row">
