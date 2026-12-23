@@ -72,6 +72,7 @@ for (const key of MAP_KEYS) {
     boxes: m.boxes,
     spawns: m.spawns,
     waypoints: m.waypoints,
+    bounds: m.bounds,
     colliders: m.boxes.map(b => ({
       minX: b.x - b.sx / 2, maxX: b.x + b.sx / 2,
       minY: b.y - b.sy / 2, maxY: b.y + b.sy / 2,
@@ -489,6 +490,18 @@ function stepPlayer(p, dt) {
   moveAxis(p, 'x', p.vel.x * dt);
   moveAxis(p, 'z', p.vel.z * dt);
   moveAxis(p, 'y', p.vel.y * dt);
+
+  // perimeter clamp: a player never leaves the playable bounds of
+  // their map (bounds inset by the player radius). This is a backstop
+  // behind the perimeter wall collision, so even a tunneling step at
+  // bhop speed cannot end up outside the arena.
+  const bnd = MAPS_REG[p.mapKey || 'factory9'].bounds;
+  if (bnd) {
+    if (p.pos.x < bnd.minX + PLAYER_R) { p.pos.x = bnd.minX + PLAYER_R; if (p.vel.x < 0) p.vel.x = 0; }
+    if (p.pos.x > bnd.maxX - PLAYER_R) { p.pos.x = bnd.maxX - PLAYER_R; if (p.vel.x > 0) p.vel.x = 0; }
+    if (p.pos.z < bnd.minZ + PLAYER_R) { p.pos.z = bnd.minZ + PLAYER_R; if (p.vel.z < 0) p.vel.z = 0; }
+    if (p.pos.z > bnd.maxZ - PLAYER_R) { p.pos.z = bnd.maxZ - PLAYER_R; if (p.vel.z > 0) p.vel.z = 0; }
+  }
 
   p.prevCrouch = p.crouch;
   p.prevSlide = !!inp.slide;
