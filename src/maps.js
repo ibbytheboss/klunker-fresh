@@ -1,4 +1,4 @@
-// Three box-layout maps built fresh from my own design. Boxes are authored
+// Four box-layout maps built fresh from my own design. Boxes are authored
 // as {x,z center, baseY(bottom), sx,sy,sz, tile, tint} and converted to the
 // renderer's center-based boxes. Colliders are the same AABBs.
 
@@ -142,7 +142,55 @@ function arena() {
   };
 }
 
-export const MAPS = [factory(), courtyard(), arena()];
+function fourcorners() {
+  const L = [];
+  B(L, 0, -1, 0, 72, 1, 72, T.CONCRETE_DARK);                        // floor slab
+  wall(L, 0, -36, 72, 4.5, 'x', T.METAL); wall(L, 0, 36, 72, 4.5, 'x', T.METAL);
+  wall(L, -36, 0, 72, 4.5, 'z', T.METAL); wall(L, 36, 0, 72, 4.5, 'z', T.METAL);
+  B(L, 0, 4.5, -36, 72, 0.5, 1.4, T.TRIM); B(L, 0, 4.5, 36, 72, 0.5, 1.4, T.TRIM);
+  B(L, -36, 4.5, 0, 1.4, 0.5, 72, T.TRIM); B(L, 36, 4.5, 0, 1.4, 0.5, 72, T.TRIM);
+  B(L, 0, -0.05, 0, 24, 0.1, 24, T.CHECKER);                          // centre plaza inlay
+  // corner forts
+  tower(L, -20, -20, 6, 5, T.PANEL); tower(L, 20, -20, 6, 5, T.PANEL);
+  tower(L, -20, 20, 6, 5, T.PANEL); tower(L, 20, 20, 6, 5, T.PANEL);
+  // mid walls with open centre lanes (segments + lintel over the gap)
+  B(L, -10.5, 0, -16, 9, 3, 0.6, T.BRICK); B(L, 10.5, 0, -16, 9, 3, 0.6, T.BRICK); B(L, 0, 2.2, -16, 6, 0.8, 0.6, T.TRIM);
+  B(L, -10.5, 0, 16, 9, 3, 0.6, T.BRICK); B(L, 10.5, 0, 16, 9, 3, 0.6, T.BRICK); B(L, 0, 2.2, 16, 6, 0.8, 0.6, T.TRIM);
+  B(L, -16, 0, -10.5, 0.6, 3, 9, T.BRICK); B(L, -16, 0, 10.5, 0.6, 3, 9, T.BRICK); B(L, -16, 2.2, 0, 0.6, 0.8, 6, T.TRIM);
+  B(L, 16, 0, -10.5, 0.6, 3, 9, T.BRICK); B(L, 16, 0, 10.5, 0.6, 3, 9, T.BRICK); B(L, 16, 2.2, 0, 0.6, 0.8, 6, T.TRIM);
+  // inner quadrant planters
+  B(L, -10, 0, -10, 3, 1.1, 3, T.BRICK); B(L, 10, 0, -10, 3, 1.1, 3, T.BRICK);
+  B(L, -10, 0, 10, 3, 1.1, 3, T.BRICK); B(L, 10, 0, 10, 3, 1.1, 3, T.BRICK);
+  // crate stacks guarding the lanes
+  stack(L, -24, -8, 3, 1.4, T.WOOD); stack(L, 24, 8, 3, 1.4, T.WOOD);
+  stack(L, -8, 24, 3, 1.4, T.WOOD); stack(L, 8, -24, 3, 1.4, T.WOOD);
+  // corner pillars
+  [[-28,-28],[28,-28],[-28,28],[28,28]].forEach(p => { B(L, p[0], 0, p[1], 2.2, 5, 2.2, T.CONCRETE); B(L, p[0], 5, p[1], 3, 0.5, 3, T.TRIM); });
+  // single crates in the quadrants
+  crate(L, -28, -16); crate(L, 28, 16); crate(L, -16, 28); crate(L, 16, -28);
+  crate(L, -28, 16); crate(L, 28, -16); crate(L, -16, -28); crate(L, 16, 28);
+  // lane benches (off-centre cover)
+  B(L, -6, 0, -24, 4, 0.5, 1.2, T.WOOD); B(L, 6, 0, 24, 4, 0.5, 1.2, T.WOOD);
+  B(L, -24, 0, 6, 1.2, 0.5, 4, T.WOOD); B(L, 24, 0, -6, 1.2, 0.5, 4, T.WOOD);
+  // market stalls (canopy on posts)
+  B(L, -20, 2.6, -12, 5, 0.3, 4, T.HAZARD, [1, 0.75, 0.55]); B(L, -22, 0, -13.5, 0.4, 2.6, 0.4, T.WOOD); B(L, -18, 0, -10.5, 0.4, 2.6, 0.4, T.WOOD);
+  B(L, 20, 2.6, 12, 5, 0.3, 4, T.HAZARD, [1, 0.75, 0.55]); B(L, 22, 0, 13.5, 0.4, 2.6, 0.4, T.WOOD); B(L, 18, 0, 10.5, 0.4, 2.6, 0.4, T.WOOD);
+  // outer low walls
+  B(L, -12, 0, -28, 6, 1.1, 0.6, T.CONCRETE); B(L, 12, 0, 28, 6, 1.1, 0.6, T.CONCRETE);
+  B(L, -28, 0, 12, 0.6, 1.1, 6, T.CONCRETE); B(L, 28, 0, -12, 0.6, 1.1, 6, T.CONCRETE);
+  // lane-edge crates and mini stacks
+  crate(L, 4, -28); crate(L, -4, 28); crate(L, 28, 4); crate(L, -28, -4);
+  stack(L, -4, -28, 2, 1.2, T.METAL); stack(L, 28, -4, 2, 1.2, T.WOOD);
+  stack(L, 4, 28, 2, 1.2, T.WOOD); stack(L, -28, 4, 2, 1.2, T.METAL);
+  return {
+    name: 'Four Corners', boxes: L, bounds: { minX: -35, maxX: 35, minZ: -35, maxZ: 35 },
+    sky: { top: [0.10,0.26,0.40], horizon: [0.78,0.66,0.48], ground: [0.32,0.29,0.25], fog: [0.72,0.66,0.56], fogNear: 48, fogFar: 150, sunDir: [-0.5,0.65,0.45], sunColor: [1.12,0.95,0.72], radius: 58 },
+    spawns: [[-32,-32],[32,-32],[-32,32],[32,32],[0,-32],[0,32],[-32,0],[32,0]].map(p => ({ x: p[0], y: 0, z: p[1], yaw: Math.atan2(p[0], p[1]) })),
+    waypoints: [[0,-24],[0,24],[-24,0],[24,0],[0,-8],[0,8],[-8,0],[8,0],[0,0],[-12,-24],[12,24],[-12,24],[12,-24],[-24,-12],[24,12],[-24,12],[24,-12]].map(p => [p[0], 0, p[1]]),
+  };
+}
+
+export const MAPS = [factory(), courtyard(), arena(), fourcorners()];
 
 // ---- collision helpers over AABBs {minX..maxZ} precomputed per map ----
 export function prepareMap(map) {
