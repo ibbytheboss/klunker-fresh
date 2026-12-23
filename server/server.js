@@ -7,7 +7,7 @@
  * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
  *
  * Protocol (EXACT):
- *   client -> server {t:'join',name}
+ *   client -> server {t:'join',name,map?}  map: 'factory9'|'courtyard'|'pit' (or display names); missing/unknown -> factory9
  *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
  *             {t:'ping',ts}
  *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
@@ -40,8 +40,8 @@ const PLAYER_R = 0.45;
 const PLAYER_H = 1.8;
 const EYE_H = 1.62;
 const HEAD_TOP = 0.3;              // top 0.3 of the AABB is the head zone
-const MAX_PLAYERS = 16;
-const BOT_TARGET = 8;              // bots fill to 8 total players
+const MAX_PLAYERS = 16;              // global human cap across all maps (bots may push total rows past it)
+const BOT_TARGET = 8;              // per populated map: bots fill that map to 8 total players (humans+bots)
 const RESPAWN_DELAY = 2;           // s
 const HISTORY_SECS = 1.0;          // lag-compensation history kept per player
 const BROADCAST_HZ = 20;
@@ -60,13 +60,38 @@ const WPN_BY_NUM = { 0: 'rifle', 1: 'smg', 2: 'shotgun', 3: 'sniper' };
 const WPN_TO_NUM = { rifle: 0, smg: 1, shotgun: 2, sniper: 3, pistol: 0 };
 const BOT_NAMES = ['Viper', 'Ghost', 'Juno', 'Koda', 'Rune', 'Sable', 'Onyx', 'Echo', 'Pixel', 'Rogue', 'Nova', 'Talon', 'Wraith', 'Dash', 'Mira'];
 
-// Precomputed collision AABBs (center+size boxes from maps.js).
-const BOXES = MAP.boxes.map(b => ({
-  minX: b.x - b.sx / 2, maxX: b.x + b.sx / 2,
-  minY: b.y - b.sy / 2, maxY: b.y + b.sy / 2,
-  minZ: b.z - b.sz / 2, maxZ: b.z + b.sz / 2,
-}));
-const WELCOME_MAP = { name: MAP.name, boxes: MAP.boxes, spawns: MAP.spawns };
+// Map registry (server/maps.js): per-map data + precomputed collision
+// AABBs (center+size boxes) + welcome payload. Legacy MAP export is
+// factory9; WELCOME_MAP kept as the factory9 welcome for the boot log.
+const MAP_KEYS = ['factory9', 'courtyard', 'pit'];
+const MAPS_REG = {};
+for (const key of MAP_KEYS) {
+  const m = MAP[key];
+  MAPS_REG[key] = {
+    name: m.name,
+    boxes: m.boxes,
+    spawns: m.spawns,
+    waypoints: m.waypoints,
+    colliders: m.boxes.map(b => ({
+      minX: b.x - b.sx / 2, maxX: b.x + b.sx / 2,
+      minY: b.y - b.sy / 2, maxY: b.y + b.sy / 2,
+      minZ: b.z - b.sz / 2, maxZ: b.z + b.sz / 2,
+    })),
+    welcome: { name: m.name, boxes: m.boxes, spawns: m.spawns },
+  };
+}
+const WELCOME_MAP = MAPS_REG.factory9.welcome;
+
+// Join map resolution: slug or display name, case-insensitive, spaces/
+// underscores/hyphens ignored. Anything unknown/non-string -> factory9.
+// Whitelist match only (no prototype-key surprises from direct lookup).
+function resolveMapKey(raw) {
+  if (typeof raw !== 'string') return 'factory9';
+  const s = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (s === 'courtyard') return 'courtyard';
+  if (s === 'pit' || s === 'thepit' || s === 'arena') return 'pit';
+  return 'factory9'; // 'factory9', 'factory', unknown -> factory9
+}
 
 // ---------- small helpers ----------
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -88,7 +113,7 @@ let tickCount = 0;
 let simTime = Date.now() / 1000;
 let nextBroadcastAt = simTime + 1 / BROADCAST_HZ;
 let pendingEvents = [];
-const players = new Map(); // id -> player (humans + bots, <= MAX_PLAYERS rows)
+const players = new Map(); // id -> player (humans + bots on all maps; humans capped globally at MAX_PLAYERS)
 const conns = new Set();   // all live WS connections (incl. spectators)
 
 function overlaps(p, b) {
@@ -98,12 +123,13 @@ function overlaps(p, b) {
 }
 
 function chooseSpawn(self) {
+  const map = MAPS_REG[self.mapKey || 'factory9'];
   const foes = [];
   for (const q of players.values()) {
-    if (q !== self && !q.dead) foes.push(q.pos);
+    if (q !== self && !q.dead && q.mapKey === self.mapKey) foes.push(q.pos);
   }
-  let best = MAP.spawns[0], bestScore = -Infinity;
-  for (const s of MAP.spawns) {
+  let best = map.spawns[0], bestScore = -Infinity;
+  for (const s of map.spawns) {
     let score = Infinity;
     for (const f of foes) {
       const d = (s.x - f.x) ** 2 + (s.z - f.z) ** 2;
@@ -137,11 +163,12 @@ function spawnPlayer(p) {
   resetHistory(p);
 }
 
-function makePlayer(name, isBot) {
+function makePlayer(name, isBot, mapKey) {
   const p = {
     id: nextId++,
     name,
     isBot: !!isBot,
+    mapKey: MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9',
     sock: null, // conn for humans
     pos: { x: 0, y: 0, z: 0 },
     vel: { x: 0, y: 0, z: 0 },
@@ -173,7 +200,7 @@ function makePlayer(name, isBot) {
 
 // ---------- bots ----------
 let botNameIdx = 0;
-function createBot() {
+function createBot(mapKey) {
   const used = new Set([...players.values()].map(p => p.name));
   let name = BOT_NAMES[botNameIdx++ % BOT_NAMES.length];
   if (used.has(name)) {
@@ -181,13 +208,13 @@ function createBot() {
     while (used.has(name + n)) n++;
     name = name + n;
   }
-  const p = makePlayer(name, true);
+  const p = makePlayer(name, true, mapKey);
   const cycle = ['rifle', 'smg', 'rifle', 'shotgun', 'smg', 'rifle', 'sniper'];
   p.wpn = cycle[p.id % cycle.length];
   p.lastWpn = p.wpn;
   p.rttMs = 30 + (p.id % 5) * 8;
   p.ai = {
-    wpIdx: Math.floor(Math.random() * MAP.waypoints.length),
+    wpIdx: Math.floor(Math.random() * MAPS_REG[p.mapKey].waypoints.length),
     targetId: null, acquireAt: 0, reaction: 0.35 + (p.id % 5) * 0.07,
     errX: 0, errY: 0, errZ: 0, nextErrAt: 0,
     burstUntil: 0, pauseUntil: 0,
@@ -198,14 +225,32 @@ function createBot() {
   return p;
 }
 
+// Bots live only on human-populated maps (factory9 always, so a cold
+// server starts with factory9 bots exactly as before). When the last
+// human leaves a non-factory9 map its bots are pruned, so /health
+// returns to 8 once everyone has left. Displacement/refill is
+// within-map only; other maps' bots are never evicted here.
+function pruneBots() {
+  const humanMaps = new Set();
+  for (const p of players.values()) if (!p.isBot) humanMaps.add(p.mapKey);
+  for (const p of [...players.values()]) {
+    if (p.isBot && p.mapKey !== 'factory9' && !humanMaps.has(p.mapKey)) players.delete(p.id);
+  }
+}
 function ensureBots() {
-  while (players.size < BOT_TARGET) createBot();
+  const populated = new Set(['factory9']);
+  for (const p of players.values()) if (!p.isBot) populated.add(p.mapKey);
+  for (const key of populated) {
+    let count = 0;
+    for (const p of players.values()) if (p.mapKey === key) count++;
+    while (count < BOT_TARGET) { createBot(key); count++; }
+  }
 }
 
 // Ray vs map boxes only; returns nearest t >= 0 or Infinity.
-function rayVsMap(o, d, maxT) {
+function rayVsMap(boxes, o, d, maxT) {
   let best = maxT;
-  for (const b of BOXES) {
+  for (const b of boxes) {
     let tmin = 0, tmax = best;
     // X slab
     if (Math.abs(d.x) < 1e-12) { if (o.x < b.minX || o.x > b.maxX) continue; }
@@ -244,13 +289,13 @@ function botThink(p) {
   // acquire nearest visible alive opponent
   let target = null, targetDist = Infinity;
   for (const q of players.values()) {
-    if (q === p || q.dead) continue;
+    if (q === p || q.dead || q.mapKey !== p.mapKey) continue;
     const dx = q.pos.x - p.pos.x, dy = (q.pos.y + 1.1) - eye.y, dz = q.pos.z - p.pos.z;
     const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (dist > 70 || dist >= targetDist) continue;
     const inv = dist > 0 ? 1 / dist : 0;
     const dir = { x: dx * inv, y: dy * inv, z: dz * inv };
-    if (rayVsMap(eye, dir, dist - 0.5) < dist - 0.5) continue; // wall in the way
+    if (rayVsMap(MAPS_REG[p.mapKey].colliders, eye, dir, dist - 0.5) < dist - 0.5) continue; // wall in the way
     target = q; targetDist = dist;
   }
 
@@ -309,11 +354,12 @@ function botThink(p) {
     if (Math.random() < 0.002) inp.jump = true;
   } else {
     ai.targetId = null;
-    const wp = MAP.waypoints[ai.wpIdx % MAP.waypoints.length];
+    const wps = MAPS_REG[p.mapKey].waypoints;
+    const wp = wps[ai.wpIdx % wps.length];
     const dx = wp.x - p.pos.x, dz = wp.z - p.pos.z;
     const dist = Math.sqrt(dx * dx + dz * dz);
     if (dist < 2.5) {
-      ai.wpIdx = (ai.wpIdx + 1) % MAP.waypoints.length;
+      ai.wpIdx = (ai.wpIdx + 1) % wps.length;
     } else {
       inp.yaw = Math.atan2(-dx, -dz);
       inp.pitch = 0;
@@ -325,7 +371,7 @@ function botThink(p) {
       const moved = Math.hypot(p.pos.x - ai.stuckX, p.pos.z - ai.stuckZ);
       ai.stuckX = p.pos.x; ai.stuckZ = p.pos.z; ai.stuckTimer = 0;
       if (moved < 0.6) {
-        ai.wpIdx = (ai.wpIdx + 1) % MAP.waypoints.length;
+        ai.wpIdx = (ai.wpIdx + 1) % wps.length;
         inp.jump = true;
       }
     }
@@ -353,6 +399,7 @@ function accelerate(p, wishX, wishZ, wishSpeed, accel, dt) {
 
 function moveAxis(p, axis, delta) {
   if (delta === 0) return;
+  const BOXES = MAPS_REG[p.mapKey || 'factory9'].colliders;
   p.pos[axis] += delta;
   if (axis === 'x') {
     if (delta > 0) {
@@ -524,10 +571,10 @@ function shoot(p) {
   // lag compensation: rewind targets by rtt/2 within the stored 1s history
   const rewind = clamp((p.rttMs / 2) / 1000, 0, HISTORY_SECS);
   const atTime = simTime - rewind;
-  const wallT = rayVsMap(origin, dir, MAX_RANGE);
-
   const pellets = w.pellets || 1;
   for (let pellet = 0; pellet < pellets; pellet++) {
+  // per-pellet wall distance (later pellets re-roll dir below)
+  const wallT = rayVsMap(MAPS_REG[p.mapKey || 'factory9'].colliders, origin, dir, MAX_RANGE);
   if (pellets > 1 && pellet > 0) {
     // re-roll spread for subsequent shotgun pellets
     const up2 = Math.abs(dir.y) > 0.99 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 1, z: 0 };
@@ -540,7 +587,7 @@ function shoot(p) {
   }
   let bestP = null, bestT = wallT, bestHead = false;
   for (const q of players.values()) {
-    if (q === p || q.dead) continue;
+    if (q === p || q.dead || q.mapKey !== p.mapKey) continue;
     historyPos(q, atTime, _hp);
     const t = rayVsAABB(origin, dir,
       _hp.x - PLAYER_R, _hp.y, _hp.z - PLAYER_R,
@@ -586,6 +633,7 @@ function step() {
   tickCount++;
   simTime += STEP;
 
+  pruneBots();
   ensureBots();
 
   for (const p of players.values()) {
@@ -628,12 +676,31 @@ function playerRow(p) {
   };
 }
 
+// Per-connection state: each conn only ever receives rows/events for
+// its own map (conn.mapKey), so no cross-map ghosts or killfeed leak.
+// Event map = subject player's current map (spawn/respawn: ev.id;
+// hit/kill: shooter ev.by); events whose actor is already gone drop.
+function eventMapKey(ev) {
+  const id = ev.k === 'hit' || ev.k === 'kill' ? ev.by : ev.id;
+  const pp = players.get(id);
+  return pp ? pp.mapKey : null;
+}
 function broadcastState() {
-  const msg = JSON.stringify({ t: 'state', tick: tickCount, players: [...players.values()].map(playerRow), events: pendingEvents });
+  const rowsByMap = {};
+  for (const p of players.values()) {
+    const k = p.mapKey || 'factory9';
+    (rowsByMap[k] || (rowsByMap[k] = [])).push(playerRow(p));
+  }
+  const evs = pendingEvents;
   pendingEvents = [];
+  const msgByMap = {};
   for (const conn of conns) {
     if (!conn.joined || conn.cleaned) continue;
-    sendText(conn, msg);
+    const k = conn.mapKey || 'factory9';
+    if (!msgByMap[k]) {
+      msgByMap[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByMap[k] || [], events: evs.filter((ev) => eventMapKey(ev) === k) });
+    }
+    sendText(conn, msgByMap[k]);
   }
 }
 
@@ -683,7 +750,7 @@ function cleanupConn(conn) {
     const p = players.get(conn.playerId);
     if (p && !p.isBot) {
       players.delete(p.id);
-      ensureBots(); // humans displace bots; refill immediately on leave
+      pruneBots(); ensureBots(); // prune orphaned bots, then refill live maps
     }
     conn.playerId = null;
   }
@@ -780,25 +847,29 @@ function onMessage(conn, payload) {
   if (msg.t === 'join') {
     if (conn.joined) return;
     conn.joined = true;
+    conn.mapKey = resolveMapKey(msg.map);
     const humans = [...players.values()].filter(p => !p.isBot).length;
     if (humans >= MAX_PLAYERS) {
-      conn.spectator = true; // spectators still receive state broadcasts
-      sendText(conn, JSON.stringify({ t: 'welcome', id: 0, map: WELCOME_MAP }));
+      conn.spectator = true; // spectators still receive their map's state broadcasts
+      sendText(conn, JSON.stringify({ t: 'welcome', id: 0, map: MAPS_REG[conn.mapKey].welcome }));
       return;
     }
-    // humans displace bots so the total stays filled to BOT_TARGET
-    if (players.size >= BOT_TARGET) {
+    // humans displace a bot on their own map so that map stays filled
+    // to BOT_TARGET; other maps' bots are untouched
+    let onMap = 0;
+    for (const p of players.values()) if (p.mapKey === conn.mapKey) onMap++;
+    if (onMap >= BOT_TARGET) {
       let victim = null;
-      for (const p of players.values()) if (p.isBot && (!victim || p.id > victim.id)) victim = p;
+      for (const p of players.values()) if (p.isBot && p.mapKey === conn.mapKey && (!victim || p.id > victim.id)) victim = p;
       if (victim) players.delete(victim.id);
     }
     let name = typeof msg.name === 'string' ? msg.name.trim().slice(0, 24) : '';
     if (!name) name = 'Player';
-    const p = makePlayer(name, false);
+    const p = makePlayer(name, false, conn.mapKey);
     p.sock = conn;
     conn.playerId = p.id;
     pendingEvents.push({ k: 'spawn', id: p.id });
-    sendText(conn, JSON.stringify({ t: 'welcome', id: p.id, map: WELCOME_MAP }));
+    sendText(conn, JSON.stringify({ t: 'welcome', id: p.id, map: MAPS_REG[p.mapKey].welcome }));
     return;
   }
 
@@ -854,7 +925,7 @@ server.on('upgrade', (req, socket, head) => {
       'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n');
     const conn = {
       socket, buffer: Buffer.alloc(0), frags: null, fragOpcode: 0,
-      joined: false, spectator: false, playerId: null,
+      joined: false, spectator: false, playerId: null, mapKey: 'factory9',
       cleaned: false, lastPongAt: Date.now(),
     };
     conns.add(conn);
@@ -922,5 +993,5 @@ process.on('uncaughtException', e => { console.error('uncaughtException:', e && 
 process.on('unhandledRejection', e => { console.error('unhandledRejection:', e && e && e.message ? e.message : e); });
 
 server.listen(PORT, () => {
-  console.log(`klunker-server listening on port ${PORT} map=${WELCOME_MAP.name} boxes=${WELCOME_MAP.boxes.length} spawns=${WELCOME_MAP.spawns.length} players=${players.size}`);
+  console.log(`klunker-server listening on port ${PORT} maps=${MAP_KEYS.map(k => MAPS_REG[k].name + ':' + MAPS_REG[k].boxes.length).join(',')} players=${players.size}`);
 });
