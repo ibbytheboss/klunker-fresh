@@ -7,13 +7,13 @@
  * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
  *
  * Protocol (EXACT):
- *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'ffa', missing/unknown -> ffa
+ *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'hardpoint'|'hp'|'ffa', missing/unknown -> ffa
  *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
  *             {t:'ping',ts}
  *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
- *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],dom:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner},
+ *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],dom:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner},hp:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner,active,rotIn},
  *              events:[{k:'hit',by,target,dmg,head},{k:'kill',by,target,wpn,head},
- *                      {k:'spawn',id},{k:'respawn',id},{k:'dom_cap',zone,team},{k:'dom_win',team,winner,scores}]}
+ *                      {k:'spawn',id},{k:'respawn',id},{k:'dom_cap',zone,team},{k:'dom_win',team,winner,scores},{k:'hp_cap',zone,team},{k:'hp_win',team,winner,scores}]}
  *             {t:'pong',ts}
  *
  * Authority: inputs-only. The server NEVER reads client-sent position,
@@ -50,6 +50,8 @@ const MAX_RANGE = 250;
 const DOM_WIN = Math.max(1, parseInt(process.env.KLUNKER_DOM_WIN || '100', 10) || 100); // domination score to win (env is a test seam only)
 const DOM_ZONE_R = 6;
 const DOM_CAPTURE_SEC = 1.5;       // sole-team hold time to flip a zone
+const HP_WIN = Math.max(1, parseInt(process.env.KLUNKER_HP_WIN || '100', 10) || 100); // hardpoint score to win (env is a test seam only)
+const HP_ROT_SEC = (() => { const v = parseFloat(process.env.KLUNKER_HP_ROT_SEC || '45'); return Number.isFinite(v) && v > 0 ? v : 45; })(); // active-zone rotation period in server seconds (env is a test seam only; shipped default 45)
 
 const WEAPONS = {
   rifle:   { dmg: 26,  rof: 10,   auto: true,  spread: 0.011, pellets: 1 },
@@ -107,6 +109,8 @@ function deriveDomZones(reg) {
   return out;
 }
 for (const key of MAP_KEYS) MAPS_REG[key].domZones = deriveDomZones(MAPS_REG[key]);
+// Hardpoint uses the same three derived zone positions (A/B/C, r=6).
+for (const key of MAP_KEYS) MAPS_REG[key].hpZones = MAPS_REG[key].domZones;
 const WELCOME_MAP = MAPS_REG.factory9.welcome;
 
 // Join map resolution: slug or display name, case-insensitive, spaces/
@@ -122,12 +126,13 @@ function resolveMapKey(raw) {
 }
 
 // Join mode resolution: 'teams' (aliases team/tdm), 'domination'
-// (alias dom) or 'ffa', case/space-insensitive. Anything unknown/
+// (alias dom), 'hardpoint' (alias hp) or 'ffa', case/space-insensitive. Anything unknown/
 // non-string -> ffa, so a client that sends no mode plays exactly
 // the original free-for-all.
 function resolveModeKey(raw) {
   if (typeof raw !== 'string') return 'ffa';
   const s = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (s === 'hardpoint' || s === 'hp') return 'hardpoint';
   if (s === 'domination' || s === 'dom') return 'domination';
   if (s === 'teams' || s === 'team' || s === 'tdm') return 'teams';
   return 'ffa';
@@ -136,12 +141,12 @@ function resolveModeKey(raw) {
 // bots, spawns or shots even on the same map.
 function lobbyKey(mapKey, modeKey) {
   const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
-  return mk + ':' + (modeKey === 'domination' ? 'domination' : modeKey === 'teams' ? 'teams' : 'ffa');
+  return mk + ':' + (modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa');
 }
 // Balanced team for a new lobby member: smaller team wins, ties are
 // random. Existing players are never reshuffled. FFA has no teams (-1).
 function pickTeamFor(mapKey, modeKey) {
-  const targetMode = modeKey === 'domination' ? 'domination' : modeKey === 'teams' ? 'teams' : null;
+  const targetMode = modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : null;
   if (!targetMode) return -1;
   const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
   let red = 0, blue = 0;
@@ -157,7 +162,7 @@ function isEnemy(a, b) {
   if (!a || !b || a.mapKey !== b.mapKey) return false;
   const am = a.modeKey || 'ffa', bm = b.modeKey || 'ffa';
   if (am !== bm) return false;
-  if (am !== 'teams' && am !== 'domination') return true;
+  if (am !== 'teams' && am !== 'domination' && am !== 'hardpoint') return true;
   return a.team !== b.team;
 }
 
@@ -238,6 +243,95 @@ function stepDomination(dt) {
   }
 }
 
+// ---------- hardpoint (per-lobby active-zone state) ----------
+// One live state per map:hardpoint lobby, created lazily and dropped
+// when its last player leaves. Exactly one zone is active (starting
+// at A); every HP_ROT_SEC of server time the active zone advances
+// A->B->C->A and every zone resets to neutral. Only the active zone
+// captures (sole-team hold over DOM_CAPTURE_SEC, contested holds,
+// empty/owner-present decays), contests and scores 1 pt/sec for its
+// owner; inactive zones never progress or score. First to HP_WIN
+// wins once, emits hp_win, then capture/scoring/rotation freeze
+// while play continues.
+const hpLobbies = new Map();
+function getHpLobby(mapKey, modeKey) {
+  if (modeKey !== 'hardpoint') return null;
+  const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
+  const k = lobbyKey(mk, 'hardpoint');
+  let s = hpLobbies.get(k);
+  if (!s) {
+    s = {
+      mapKey: mk,
+      zones: MAPS_REG[mk].hpZones.map(z => ({ id: z.id, x: z.x, z: z.z, r: z.r, owner: -1, capTeam: -1, capProg: 0 })),
+      scores: [0, 0],
+      winner: -1,
+      active: 0,
+      rotLeft: HP_ROT_SEC,
+    };
+    hpLobbies.set(k, s);
+  }
+  return s;
+}
+function hpPayload(mapKey, modeKey) {
+  const s = getHpLobby(mapKey, modeKey);
+  if (!s) return null;
+  return {
+    zones: s.zones.map(z => ({ id: z.id, x: r3(z.x), z: r3(z.z), r: z.r, owner: z.owner, capTeam: z.capTeam, capProg: r3(z.capProg) })),
+    scores: [r3(s.scores[0]), r3(s.scores[1])],
+    winner: s.winner,
+    active: s.active,
+    rotIn: r3(Math.max(0, s.rotLeft)),
+  };
+}
+function stepHardpoint(dt) {
+  const active = new Set();
+  for (const p of players.values()) if ((p.modeKey || 'ffa') === 'hardpoint') active.add(lobbyKey(p.mapKey, 'hardpoint'));
+  for (const k of [...hpLobbies.keys()]) if (!active.has(k)) hpLobbies.delete(k);
+  for (const s of hpLobbies.values()) {
+    if (s.winner >= 0) continue; // frozen after the win (capture, scoring, rotation)
+    s.rotLeft -= dt;
+    if (s.rotLeft <= 0) {
+      s.active = (s.active + 1) % s.zones.length;
+      s.rotLeft = HP_ROT_SEC;
+      for (const z of s.zones) { z.owner = -1; z.capTeam = -1; z.capProg = 0; }
+    }
+    const z = s.zones[s.active];
+    let c0 = 0, c1 = 0;
+    for (const p of players.values()) {
+      if (p.dead || p.mapKey !== s.mapKey || (p.modeKey || 'ffa') !== 'hardpoint') continue;
+      if (p.team !== 0 && p.team !== 1) continue;
+      const dx = p.pos.x - z.x, dz = p.pos.z - z.z;
+      if (dx * dx + dz * dz > z.r * z.r) continue;
+      if (p.team === 0) c0++; else c1++;
+    }
+    if (c0 > 0 && c1 > 0) {
+      // contested: hold progress, flip nothing
+    } else if (c0 + c1 === 0) {
+      z.capProg = Math.max(0, z.capProg - dt / DOM_CAPTURE_SEC);
+      if (z.capProg <= 0) z.capTeam = -1;
+    } else {
+      const t = c0 > 0 ? 0 : 1;
+      if (z.owner === t) {
+        z.capProg = Math.max(0, z.capProg - dt / DOM_CAPTURE_SEC);
+        if (z.capProg <= 0) z.capTeam = -1;
+      } else {
+        if (z.capTeam !== t) { z.capTeam = t; z.capProg = 0; }
+        z.capProg += dt / DOM_CAPTURE_SEC;
+        if (z.capProg >= 1) {
+          z.owner = t; z.capTeam = -1; z.capProg = 0;
+          pendingEvents.push({ k: 'hp_cap', zone: z.id, team: t, owner: t, mapKey: s.mapKey, modeKey: 'hardpoint' });
+        }
+      }
+    }
+    if (z.owner === 0 || z.owner === 1) s.scores[z.owner] += dt;
+    if (s.scores[0] >= HP_WIN || s.scores[1] >= HP_WIN) {
+      const w = s.scores[0] >= s.scores[1] ? 0 : 1;
+      s.winner = w;
+      pendingEvents.push({ k: 'hp_win', team: w, winner: w, scores: [r3(s.scores[0]), r3(s.scores[1])], mapKey: s.mapKey, modeKey: 'hardpoint' });
+    }
+  }
+}
+
 // ---------- small helpers ----------
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const isNum = v => typeof v === 'number' && Number.isFinite(v);
@@ -314,7 +408,7 @@ function makePlayer(name, isBot, mapKey, modeKey) {
     name,
     isBot: !!isBot,
     mapKey: MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9',
-    modeKey: modeKey === 'domination' ? 'domination' : modeKey === 'teams' ? 'teams' : 'ffa',
+    modeKey: modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa',
     team: pickTeamFor(mapKey, modeKey),
     sock: null, // conn for humans
     pos: { x: 0, y: 0, z: 0 },
@@ -506,19 +600,25 @@ function botThink(p) {
   } else {
     ai.targetId = null;
     const wps = MAPS_REG[p.mapKey].waypoints;
-    // Domination: contest the nearest zone not owned by this team
-    // (retarget every 3-5s). Other modes keep waypoint wandering.
-    let domGoal = null;
-    if (p.modeKey === 'domination') {
-      const ds = getDomLobby(p.mapKey, p.modeKey);
+    // Domination: contest the nearest zone not owned by this team.
+    // Hardpoint: contest the ACTIVE zone only. Both retarget every
+    // 3-5s (and immediately when the hardpoint active zone rotates).
+    // Other modes keep waypoint wandering.
+    let zoneGoal = null;
+    if (p.modeKey === 'domination' || p.modeKey === 'hardpoint') {
+      const ds = p.modeKey === 'hardpoint' ? getHpLobby(p.mapKey, p.modeKey) : getDomLobby(p.mapKey, p.modeKey);
       if (ds && ds.winner < 0) {
-        if (simTime >= ai.zoneRetargetAt || ai.zoneIdx < 0 || ai.zoneIdx >= ds.zones.length) {
+        if (simTime >= ai.zoneRetargetAt || ai.zoneIdx < 0 || ai.zoneIdx >= ds.zones.length || (p.modeKey === 'hardpoint' && ai.zoneIdx !== ds.active)) {
           let best = -1, bestD = Infinity;
-          ds.zones.forEach((z, zi) => {
-            if (z.owner === p.team) return;
-            const dd = Math.hypot(z.x - p.pos.x, z.z - p.pos.z);
-            if (dd < bestD) { bestD = dd; best = zi; }
-          });
+          if (p.modeKey === 'hardpoint') {
+            best = ds.active;
+          } else {
+            ds.zones.forEach((z, zi) => {
+              if (z.owner === p.team) return;
+              const dd = Math.hypot(z.x - p.pos.x, z.z - p.pos.z);
+              if (dd < bestD) { bestD = dd; best = zi; }
+            });
+          }
           ai.zoneIdx = best;
           ai.zoneRetargetAt = simTime + 3 + Math.random() * 2;
           if (best >= 0) {
@@ -530,12 +630,13 @@ function botThink(p) {
         }
         if (ai.zoneIdx >= 0) {
           const z = ds.zones[ai.zoneIdx];
-          if (z.owner === p.team) ai.zoneIdx = -1; else domGoal = z;
+          if (p.modeKey === 'hardpoint') zoneGoal = z;
+          else if (z.owner === p.team) ai.zoneIdx = -1; else zoneGoal = z;
         }
       }
     }
-    if (domGoal) {
-      const dx = domGoal.x - p.pos.x, dz = domGoal.z - p.pos.z;
+    if (zoneGoal) {
+      const dx = zoneGoal.x - p.pos.x, dz = zoneGoal.z - p.pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist >= 2.5) { inp.yaw = Math.atan2(-dx, -dz); inp.pitch = 0; moveX = dx / dist; moveZ = dz / dist; }
       else if (dist > 0.01) { inp.yaw = Math.atan2(-dx, -dz); inp.pitch = 0; }
@@ -856,6 +957,7 @@ function step() {
   }
 
   stepDomination(STEP);
+  stepHardpoint(STEP);
 
   if (simTime >= nextBroadcastAt) {
     broadcastState();
@@ -874,7 +976,7 @@ function playerRow(p) {
     dead: !!p.dead,
     ads: !!p.ads,
     crouch: !!p.crouch,
-    team: (p.modeKey === 'teams' || p.modeKey === 'domination') ? (p.team === 1 ? 1 : 0) : -1,
+    team: (p.modeKey === 'teams' || p.modeKey === 'domination' || p.modeKey === 'hardpoint') ? (p.team === 1 ? 1 : 0) : -1,
   };
 }
 
@@ -901,7 +1003,7 @@ function broadcastState() {
     if (!conn.joined || conn.cleaned) continue;
     const k = lobbyKey(conn.mapKey, conn.modeKey);
     if (!msgByLobby[k]) {
-      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], dom: conn.modeKey === 'domination' ? domPayload(conn.mapKey, conn.modeKey) : null, events: evs.filter((ev) => eventLobbyKey(ev) === k) });
+      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], dom: conn.modeKey === 'domination' ? domPayload(conn.mapKey, conn.modeKey) : null, hp: conn.modeKey === 'hardpoint' ? hpPayload(conn.mapKey, conn.modeKey) : null, events: evs.filter((ev) => eventLobbyKey(ev) === k) });
     }
     sendText(conn, msgByLobby[k]);
   }
