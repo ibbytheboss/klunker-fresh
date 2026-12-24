@@ -9,7 +9,7 @@ export class NetClient {
   constructor(url, handlers) {
     this.url = url; this.h = handlers || {};
     this.ws = null; this.open = false;
-    this.myId = null; this.welcomeMap = null; this.mapSlug = null; this.modeKey = 'ffa'; this._modeGiven = false; this.dom = null;
+    this.myId = null; this.welcomeMap = null; this.mapSlug = null; this.modeKey = 'ffa'; this._modeGiven = false; this.dom = null; this.hp = null;
     this.lastStateAt = 0; this.lastStatePlayers = 0; this.lastTick = -1;
     this.stateFresh = false;
     this.pingMs = null; this._pingSent = new Map();
@@ -18,7 +18,7 @@ export class NetClient {
     this.latest = new Map();  // id -> player object (authoritative snapshot fields)
   }
   // map: slug string ('factory9'|'courtyard'|'pit'|'fourcorners') or {map: slug, mode}.
-  // mode: 'ffa' | 'teams' (aliases team/tdm) | 'domination' (alias dom), as 3rd arg or object field.
+  // mode: 'ffa' | 'teams' (aliases team/tdm) | 'domination' (alias dom) | 'hardpoint' (alias hp), as 3rd arg or object field.
   // Omitted/null reuses the last connect() values (reconnect-safe); never given
   // -> no mode field is sent and the server defaults (ffa). Backward compatible.
   connect(name, map, mode) {
@@ -30,7 +30,7 @@ export class NetClient {
     if (typeof md === 'string' && md) {
       this._modeGiven = true;
       const n = md.trim().toLowerCase().replace(/[\s_-]+/g, '');
-      this.modeKey = (n === 'domination' || n === 'dom') ? 'domination' : (n === 'teams' || n === 'team' || n === 'tdm') ? 'teams' : 'ffa';
+      this.modeKey = (n === 'hardpoint' || n === 'hp') ? 'hardpoint' : (n === 'domination' || n === 'dom') ? 'domination' : (n === 'teams' || n === 'team' || n === 'tdm') ? 'teams' : 'ffa';
     }
     try { this.ws = new WebSocket(this.url); } catch (e) { this._status(); return; }
     const ws = this.ws;
@@ -44,8 +44,8 @@ export class NetClient {
       this._status();
     };
     ws.onmessage = (ev) => this._onMsg(ev.data);
-    ws.onclose = () => { this.open = false; this.stateFresh = false; this.dom = null; this._status(); };
-    ws.onerror = () => { this.open = false; this.stateFresh = false; this.dom = null; this._status(); };
+    ws.onclose = () => { this.open = false; this.stateFresh = false; this.dom = null; this.hp = null; this._status(); };
+    ws.onerror = () => { this.open = false; this.stateFresh = false; this.dom = null; this.hp = null; this._status(); };
   }
   close() { try { this.ws && this.ws.close(); } catch (e) {} this.ws = null; this.open = false; }
   _pingLoop() {
@@ -77,7 +77,7 @@ export class NetClient {
       return;
     }
     if (m.t === 'welcome') {
-      this.myId = m.id; this.welcomeMap = m.map; this.dom = (m.dom && typeof m.dom === 'object') ? m.dom : null;
+      this.myId = m.id; this.welcomeMap = m.map; this.dom = (m.dom && typeof m.dom === 'object') ? m.dom : null; this.hp = (m.hp && typeof m.hp === 'object') ? m.hp : null;
       this.buffers.delete(this.myId); this.latest.delete(this.myId); // pre-welcome state may have buffered our own row
       if (this.h.onWelcome) this.h.onWelcome(m);
       this._status();
@@ -87,6 +87,7 @@ export class NetClient {
       this.lastStateAt = performance.now(); this.stateFresh = true;
       this.lastTick = m.tick;
       this.dom = ('dom' in m) ? ((m.dom && typeof m.dom === 'object') ? m.dom : null) : this.dom;
+      this.hp = ('hp' in m) ? ((m.hp && typeof m.hp === 'object') ? m.hp : null) : this.hp;
       const now = this.lastStateAt;
       const players = Array.isArray(m.players) ? m.players : [];
       this.lastStatePlayers = players.length;
@@ -121,6 +122,7 @@ export class NetClient {
       myId: this.myId,
       map: this.welcomeMap,
       dom: this.dom,
+      hp: this.hp,
     };
   }
   isLive() { return this.getStatus().live; }
