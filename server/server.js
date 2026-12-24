@@ -7,13 +7,13 @@
  * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
  *
  * Protocol (EXACT):
- *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'hardpoint'|'hp'|'ffa', missing/unknown -> ffa
+ *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'hardpoint'|'hp'|'ctf'|'capture'|'ffa', missing/unknown -> ffa
  *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
  *             {t:'ping',ts}
  *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
- *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],dom:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner},hp:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner,active,rotIn},
+ *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],dom:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner},hp:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner,active,rotIn},ctf:null|{scores:[red,blue],winner,winTarget,bases:{red:{x,z},blue:{x,z}},flags:[{team,state,carrierId,x,z}]},
  *              events:[{k:'hit',by,target,dmg,head},{k:'kill',by,target,wpn,head},
- *                      {k:'spawn',id},{k:'respawn',id},{k:'dom_cap',zone,team},{k:'dom_win',team,winner,scores},{k:'hp_cap',zone,team},{k:'hp_win',team,winner,scores}]}
+ *                      {k:'spawn',id},{k:'respawn',id},{k:'dom_cap',zone,team},{k:'dom_win',team,winner,scores},{k:'hp_cap',zone,team},{k:'hp_win',team,winner,scores},{k:'ctf_pickup',flag,by,team},{k:'ctf_drop',flag,by},{k:'ctf_return',flag,by},{k:'ctf_capture',flag,team,by,scores},{k:'ctf_win',team,winner,scores}]}
  *             {t:'pong',ts}
  *
  * Authority: inputs-only. The server NEVER reads client-sent position,
@@ -52,6 +52,10 @@ const DOM_ZONE_R = 6;
 const DOM_CAPTURE_SEC = 1.5;       // sole-team hold time to flip a zone
 const HP_WIN = Math.max(1, parseInt(process.env.KLUNKER_HP_WIN || '100', 10) || 100); // hardpoint score to win (env is a test seam only)
 const HP_ROT_SEC = (() => { const v = parseFloat(process.env.KLUNKER_HP_ROT_SEC || '45'); return Number.isFinite(v) && v > 0 ? v : 45; })(); // active-zone rotation period in server seconds (env is a test seam only; shipped default 45)
+const CTF_WIN = Math.max(1, parseInt(process.env.KLUNKER_CTF_WIN || '3', 10) || 3); // captures to win (env is a test seam only)
+const CTF_CAPTURE_R = 6;     // carrier within this distance of own base scores
+const CTF_PICKUP_R = 2.5;    // XZ distance to pick up / return a flag
+const CTF_DROP_SEC = 15;     // dropped flag auto-returns home after this long
 
 const WEAPONS = {
   rifle:   { dmg: 26,  rof: 10,   auto: true,  spread: 0.011, pellets: 1 },
@@ -111,6 +115,29 @@ function deriveDomZones(reg) {
 for (const key of MAP_KEYS) MAPS_REG[key].domZones = deriveDomZones(MAPS_REG[key]);
 // Hardpoint uses the same three derived zone positions (A/B/C, r=6).
 for (const key of MAP_KEYS) MAPS_REG[key].hpZones = MAPS_REG[key].domZones;
+// Capture the Flag bases per map (derived once at boot, maps.js untouched):
+// redBase = waypoint nearest the westmost spawn (min x), blueBase = waypoint
+// nearest the eastmost spawn (max x); if both pick the same waypoint, blue
+// takes the next-nearest distinct waypoint.
+function deriveCtfBases(reg) {
+  const wps = reg.waypoints, spawns = reg.spawns;
+  let west = spawns[0], east = spawns[0];
+  for (const sp of spawns) { if (sp.x < west.x) west = sp; if (sp.x > east.x) east = sp; }
+  function nearestWpIdx(target, exclude) {
+    let best = -1, bestD = Infinity;
+    for (let i = 0; i < wps.length; i++) {
+      if (i === exclude) continue;
+      const d = (wps[i].x - target.x) * (wps[i].x - target.x) + (wps[i].z - target.z) * (wps[i].z - target.z);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+  const redIdx = nearestWpIdx(west, -1);
+  let blueIdx = nearestWpIdx(east, -1);
+  if (blueIdx === redIdx) blueIdx = nearestWpIdx(east, redIdx);
+  return { red: { x: wps[redIdx].x, z: wps[redIdx].z }, blue: { x: wps[blueIdx].x, z: wps[blueIdx].z }, redIdx, blueIdx };
+}
+for (const key of MAP_KEYS) MAPS_REG[key].ctfBases = deriveCtfBases(MAPS_REG[key]);
 const WELCOME_MAP = MAPS_REG.factory9.welcome;
 
 // Join map resolution: slug or display name, case-insensitive, spaces/
@@ -126,12 +153,13 @@ function resolveMapKey(raw) {
 }
 
 // Join mode resolution: 'teams' (aliases team/tdm), 'domination'
-// (alias dom), 'hardpoint' (alias hp) or 'ffa', case/space-insensitive. Anything unknown/
+// (alias dom), 'hardpoint' (alias hp), 'ctf' (alias capture) or 'ffa', case/space-insensitive. Anything unknown/
 // non-string -> ffa, so a client that sends no mode plays exactly
 // the original free-for-all.
 function resolveModeKey(raw) {
   if (typeof raw !== 'string') return 'ffa';
   const s = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (s === 'ctf' || s === 'capture') return 'ctf';
   if (s === 'hardpoint' || s === 'hp') return 'hardpoint';
   if (s === 'domination' || s === 'dom') return 'domination';
   if (s === 'teams' || s === 'team' || s === 'tdm') return 'teams';
@@ -141,12 +169,12 @@ function resolveModeKey(raw) {
 // bots, spawns or shots even on the same map.
 function lobbyKey(mapKey, modeKey) {
   const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
-  return mk + ':' + (modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa');
+  return mk + ':' + (modeKey === 'ctf' ? 'ctf' : modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa');
 }
 // Balanced team for a new lobby member: smaller team wins, ties are
 // random. Existing players are never reshuffled. FFA has no teams (-1).
 function pickTeamFor(mapKey, modeKey) {
-  const targetMode = modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : null;
+  const targetMode = modeKey === 'ctf' ? 'ctf' : modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : null;
   if (!targetMode) return -1;
   const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
   let red = 0, blue = 0;
@@ -162,7 +190,7 @@ function isEnemy(a, b) {
   if (!a || !b || a.mapKey !== b.mapKey) return false;
   const am = a.modeKey || 'ffa', bm = b.modeKey || 'ffa';
   if (am !== bm) return false;
-  if (am !== 'teams' && am !== 'domination' && am !== 'hardpoint') return true;
+  if (am !== 'teams' && am !== 'domination' && am !== 'hardpoint' && am !== 'ctf') return true;
   return a.team !== b.team;
 }
 
@@ -332,6 +360,137 @@ function stepHardpoint(dt) {
   }
 }
 
+
+// ---------- capture the flag (per-lobby flag state) ----------
+// One live state per map:ctf lobby, created lazily and dropped when
+// its last player leaves. flags[0] is RED's flag (sits at redBase),
+// flags[1] is BLUE's flag (sits at blueBase). A flag is home, carried
+// (carrierId follows that player), or dropped (enemy carrier died or
+// left; auto-returns home after CTF_DROP_SEC, or instantly when an
+// owner-team player touches it). An enemy carrier scores by reaching
+// within CTF_CAPTURE_R of their OWN base while their own flag is home
+// (blocked otherwise, no score and no event). First to CTF_WIN wins
+// once, emits ctf_win, then flag changes freeze while play continues.
+const ctfLobbies = new Map();
+function getCtfLobby(mapKey, modeKey) {
+  if (modeKey !== 'ctf') return null;
+  const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
+  const k = lobbyKey(mk, 'ctf');
+  let st = ctfLobbies.get(k);
+  if (!st) {
+    const bases = MAPS_REG[mk].ctfBases;
+    st = {
+      mapKey: mk,
+      bases,
+      flags: [
+        { team: 0, state: 'home', carrierId: null, x: bases.red.x, z: bases.red.z, dropLeft: 0, cx: bases.red.x, cz: bases.red.z },
+        { team: 1, state: 'home', carrierId: null, x: bases.blue.x, z: bases.blue.z, dropLeft: 0, cx: bases.blue.x, cz: bases.blue.z },
+      ],
+      scores: [0, 0],
+      winner: -1,
+    };
+    ctfLobbies.set(k, st);
+  }
+  return st;
+}
+function ctfPayload(mapKey, modeKey) {
+  const st = getCtfLobby(mapKey, modeKey);
+  if (!st) return null;
+  return {
+    scores: [r3(st.scores[0]), r3(st.scores[1])],
+    winner: st.winner,
+    winTarget: CTF_WIN,
+    bases: { red: { x: r3(st.bases.red.x), z: r3(st.bases.red.z) }, blue: { x: r3(st.bases.blue.x), z: r3(st.bases.blue.z) } },
+    flags: st.flags.map((f) => {
+      let fx = f.x, fz = f.z;
+      if (f.state === 'carried') {
+        const c = players.get(f.carrierId);
+        if (c) { fx = c.pos.x; fz = c.pos.z; } else { fx = f.cx; fz = f.cz; }
+      }
+      return { team: f.team, state: f.state, carrierId: f.carrierId, x: r3(fx), z: r3(fz) };
+    }),
+  };
+}
+function sendFlagHome(st, f) {
+  const base = f.team === 1 ? st.bases.blue : st.bases.red;
+  f.state = 'home'; f.carrierId = null; f.x = base.x; f.z = base.z; f.dropLeft = 0; f.cx = base.x; f.cz = base.z;
+}
+function stepCtf(dt) {
+  const active = new Set();
+  for (const p of players.values()) if ((p.modeKey || 'ffa') === 'ctf') active.add(lobbyKey(p.mapKey, 'ctf'));
+  for (const k of [...ctfLobbies.keys()]) if (!active.has(k)) ctfLobbies.delete(k);
+  for (const st of ctfLobbies.values()) {
+    if (st.winner >= 0) continue; // frozen after the win: no pickup/capture/return changes
+    // Carried validity first: a carrier who is missing, dead, or in the
+    // wrong lobby drops the flag at their last known position.
+    for (const f of st.flags) {
+      if (f.state !== 'carried') continue;
+      const c = players.get(f.carrierId);
+      const valid = !!c && !c.dead && c.mapKey === st.mapKey && (c.modeKey || 'ffa') === 'ctf' && c.team !== f.team;
+      if (!valid) {
+        const oldCarrierId = f.carrierId;
+        f.state = 'dropped'; f.carrierId = null;
+        f.x = f.cx; f.z = f.cz; f.dropLeft = CTF_DROP_SEC;
+        pendingEvents.push({ k: 'ctf_drop', flag: f.team, by: oldCarrierId, mapKey: st.mapKey, modeKey: 'ctf' });
+      } else {
+        f.cx = c.pos.x; f.cz = c.pos.z;
+      }
+    }
+    // Pickup (enemy touching a home/dropped flag) and owner-touch return
+    // (owner team touching its own dropped flag).
+    for (const f of st.flags) {
+      if (f.state === 'carried') continue;
+      for (const p of players.values()) {
+        if (p.dead || p.mapKey !== st.mapKey || (p.modeKey || 'ffa') !== 'ctf') continue;
+        if (p.team !== 0 && p.team !== 1) continue;
+        const dx = p.pos.x - f.x, dz = p.pos.z - f.z;
+        if (dx * dx + dz * dz > CTF_PICKUP_R * CTF_PICKUP_R) continue;
+        if (p.team !== f.team) {
+          f.state = 'carried'; f.carrierId = p.id; f.cx = p.pos.x; f.cz = p.pos.z; f.dropLeft = 0;
+          pendingEvents.push({ k: 'ctf_pickup', flag: f.team, by: p.id, team: p.team, mapKey: st.mapKey, modeKey: 'ctf' });
+          break;
+        }
+        if (p.team === f.team && f.state === 'dropped') {
+          sendFlagHome(st, f);
+          pendingEvents.push({ k: 'ctf_return', flag: f.team, by: p.id, mapKey: st.mapKey, modeKey: 'ctf' });
+          break;
+        }
+      }
+    }
+    // Dropped flags auto-return when their timer expires.
+    for (const f of st.flags) {
+      if (f.state !== 'dropped') continue;
+      f.dropLeft -= dt;
+      if (f.dropLeft <= 0) {
+        sendFlagHome(st, f);
+        pendingEvents.push({ k: 'ctf_return', flag: f.team, by: null, mapKey: st.mapKey, modeKey: 'ctf' });
+      }
+    }
+    // Capture: an enemy carrier at their own base scores only while
+    // their own flag is home; otherwise the capture is blocked.
+    for (const f of st.flags) {
+      if (f.state !== 'carried') continue;
+      const c = players.get(f.carrierId);
+      if (!c || c.dead) continue;
+      const ownBase = c.team === 1 ? st.bases.blue : st.bases.red;
+      const dx = c.pos.x - ownBase.x, dz = c.pos.z - ownBase.z;
+      if (dx * dx + dz * dz > CTF_CAPTURE_R * CTF_CAPTURE_R) continue;
+      const ownFlag = st.flags[c.team === 1 ? 1 : 0];
+      if (!ownFlag || ownFlag.state !== 'home') continue; // blocked capture: no score, no event
+      st.scores[c.team] += 1;
+      const capturedFlagTeam = f.team;
+      sendFlagHome(st, f);
+      pendingEvents.push({ k: 'ctf_capture', flag: capturedFlagTeam, team: c.team, by: c.id, scores: [r3(st.scores[0]), r3(st.scores[1])], mapKey: st.mapKey, modeKey: 'ctf' });
+      if (st.scores[c.team] >= CTF_WIN) {
+        const w = st.scores[0] >= st.scores[1] ? 0 : 1;
+        st.winner = w;
+        pendingEvents.push({ k: 'ctf_win', team: w, winner: w, scores: [r3(st.scores[0]), r3(st.scores[1])], mapKey: st.mapKey, modeKey: 'ctf' });
+        break;
+      }
+    }
+  }
+}
+
 // ---------- small helpers ----------
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const isNum = v => typeof v === 'number' && Number.isFinite(v);
@@ -408,7 +567,7 @@ function makePlayer(name, isBot, mapKey, modeKey) {
     name,
     isBot: !!isBot,
     mapKey: MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9',
-    modeKey: modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa',
+    modeKey: modeKey === 'ctf' ? 'ctf' : modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa',
     team: pickTeamFor(mapKey, modeKey),
     sock: null, // conn for humans
     pos: { x: 0, y: 0, z: 0 },
@@ -635,7 +794,36 @@ function botThink(p) {
         }
       }
     }
-    if (zoneGoal) {
+    // Capture the Flag (ctf only): run the flag home when carrying the
+    // enemy flag, hunt the carrier when our flag is taken, escort a
+    // teammate carrier home, otherwise go pick the enemy flag up.
+    // botThink runs every tick, so becoming a carrier retargets at once;
+    // the flag-state checks below re-evaluate every think as well.
+    let ctfGoal = null;
+    if (p.modeKey === 'ctf') {
+      const cs = getCtfLobby(p.mapKey, p.modeKey);
+      if (cs && cs.winner < 0 && (p.team === 0 || p.team === 1)) {
+        const ownBase = p.team === 1 ? cs.bases.blue : cs.bases.red;
+        const myFlag = cs.flags[p.team];
+        const enemyFlag = cs.flags[p.team === 1 ? 0 : 1];
+        if (enemyFlag.state === 'carried' && enemyFlag.carrierId === p.id) {
+          ctfGoal = ownBase;
+        } else if (myFlag.state === 'carried') {
+          const carrier = players.get(myFlag.carrierId);
+          if (carrier) ctfGoal = carrier.pos;
+        }
+        if (!ctfGoal) {
+          if (enemyFlag.state === 'carried') ctfGoal = ownBase; // teammate carries it: escort home
+          else ctfGoal = enemyFlag; // home/dropped at enemy base/drop pos: go pick up
+        }
+      }
+    }
+    if (ctfGoal) {
+      const dx = ctfGoal.x - p.pos.x, dz = ctfGoal.z - p.pos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist >= 2.5) { inp.yaw = Math.atan2(-dx, -dz); inp.pitch = 0; moveX = dx / dist; moveZ = dz / dist; }
+      else if (dist > 0.01) { inp.yaw = Math.atan2(-dx, -dz); inp.pitch = 0; }
+    } else if (zoneGoal) {
       const dx = zoneGoal.x - p.pos.x, dz = zoneGoal.z - p.pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist >= 2.5) { inp.yaw = Math.atan2(-dx, -dz); inp.pitch = 0; moveX = dx / dist; moveZ = dz / dist; }
@@ -958,6 +1146,7 @@ function step() {
 
   stepDomination(STEP);
   stepHardpoint(STEP);
+  stepCtf(STEP);
 
   if (simTime >= nextBroadcastAt) {
     broadcastState();
@@ -976,7 +1165,7 @@ function playerRow(p) {
     dead: !!p.dead,
     ads: !!p.ads,
     crouch: !!p.crouch,
-    team: (p.modeKey === 'teams' || p.modeKey === 'domination' || p.modeKey === 'hardpoint') ? (p.team === 1 ? 1 : 0) : -1,
+    team: (p.modeKey === 'teams' || p.modeKey === 'domination' || p.modeKey === 'hardpoint' || p.modeKey === 'ctf') ? (p.team === 1 ? 1 : 0) : -1,
   };
 }
 
@@ -1003,7 +1192,7 @@ function broadcastState() {
     if (!conn.joined || conn.cleaned) continue;
     const k = lobbyKey(conn.mapKey, conn.modeKey);
     if (!msgByLobby[k]) {
-      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], dom: conn.modeKey === 'domination' ? domPayload(conn.mapKey, conn.modeKey) : null, hp: conn.modeKey === 'hardpoint' ? hpPayload(conn.mapKey, conn.modeKey) : null, events: evs.filter((ev) => eventLobbyKey(ev) === k) });
+      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], dom: conn.modeKey === 'domination' ? domPayload(conn.mapKey, conn.modeKey) : null, hp: conn.modeKey === 'hardpoint' ? hpPayload(conn.mapKey, conn.modeKey) : null, ctf: conn.modeKey === 'ctf' ? ctfPayload(conn.mapKey, conn.modeKey) : null, events: evs.filter((ev) => eventLobbyKey(ev) === k) });
     }
     sendText(conn, msgByLobby[k]);
   }
