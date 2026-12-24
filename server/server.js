@@ -7,13 +7,13 @@
  * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
  *
  * Protocol (EXACT):
- *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'ffa', missing/unknown -> ffa
+ *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'ffa', missing/unknown -> ffa
  *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
  *             {t:'ping',ts}
  *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
- *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],
+ *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],dom:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner},
  *              events:[{k:'hit',by,target,dmg,head},{k:'kill',by,target,wpn,head},
- *                      {k:'spawn',id},{k:'respawn',id}]}
+ *                      {k:'spawn',id},{k:'respawn',id},{k:'dom_cap',zone,team},{k:'dom_win',team,winner,scores}]}
  *             {t:'pong',ts}
  *
  * Authority: inputs-only. The server NEVER reads client-sent position,
@@ -47,6 +47,9 @@ const HISTORY_SECS = 1.0;          // lag-compensation history kept per player
 const BROADCAST_HZ = 20;
 const MAX_PAYLOAD = 1024 * 1024;
 const MAX_RANGE = 250;
+const DOM_WIN = Math.max(1, parseInt(process.env.KLUNKER_DOM_WIN || '100', 10) || 100); // domination score to win (env is a test seam only)
+const DOM_ZONE_R = 6;
+const DOM_CAPTURE_SEC = 1.5;       // sole-team hold time to flip a zone
 
 const WEAPONS = {
   rifle:   { dmg: 26,  rof: 10,   auto: true,  spread: 0.011, pellets: 1 },
@@ -81,6 +84,29 @@ for (const key of MAP_KEYS) {
     welcome: { name: m.name, boxes: m.boxes, spawns: m.spawns },
   };
 }
+// Domination zones per map: A/B/C at 20/50/80% of bounds X, mid-Z,
+// each snapped to a distinct nearest waypoint (radius 6).
+function deriveDomZones(reg) {
+  const b = reg.bounds, wps = reg.waypoints, midZ = (b.minZ + b.maxZ) / 2;
+  const targets = [
+    { id: 'A', x: b.minX + (b.maxX - b.minX) * 0.2, z: midZ },
+    { id: 'B', x: b.minX + (b.maxX - b.minX) * 0.5, z: midZ },
+    { id: 'C', x: b.minX + (b.maxX - b.minX) * 0.8, z: midZ },
+  ];
+  const used = new Set(), out = [];
+  for (const tg of targets) {
+    let best = -1, bestD = Infinity;
+    for (let i = 0; i < wps.length; i++) {
+      if (used.has(i)) continue;
+      const d = (wps[i].x - tg.x) * (wps[i].x - tg.x) + (wps[i].z - tg.z) * (wps[i].z - tg.z);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    used.add(best);
+    out.push({ id: tg.id, x: wps[best].x, z: wps[best].z, r: DOM_ZONE_R });
+  }
+  return out;
+}
+for (const key of MAP_KEYS) MAPS_REG[key].domZones = deriveDomZones(MAPS_REG[key]);
 const WELCOME_MAP = MAPS_REG.factory9.welcome;
 
 // Join map resolution: slug or display name, case-insensitive, spaces/
@@ -95,12 +121,14 @@ function resolveMapKey(raw) {
   return 'factory9'; // 'factory9', 'factory', unknown -> factory9
 }
 
-// Join mode resolution: 'teams' (aliases team/tdm) or 'ffa', case/
-// space-insensitive. Anything unknown/non-string -> ffa, so a client
-// that sends no mode plays exactly the original free-for-all.
+// Join mode resolution: 'teams' (aliases team/tdm), 'domination'
+// (alias dom) or 'ffa', case/space-insensitive. Anything unknown/
+// non-string -> ffa, so a client that sends no mode plays exactly
+// the original free-for-all.
 function resolveModeKey(raw) {
   if (typeof raw !== 'string') return 'ffa';
   const s = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (s === 'domination' || s === 'dom') return 'domination';
   if (s === 'teams' || s === 'team' || s === 'tdm') return 'teams';
   return 'ffa';
 }
@@ -108,16 +136,17 @@ function resolveModeKey(raw) {
 // bots, spawns or shots even on the same map.
 function lobbyKey(mapKey, modeKey) {
   const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
-  return mk + ':' + (modeKey === 'teams' ? 'teams' : 'ffa');
+  return mk + ':' + (modeKey === 'domination' ? 'domination' : modeKey === 'teams' ? 'teams' : 'ffa');
 }
 // Balanced team for a new lobby member: smaller team wins, ties are
 // random. Existing players are never reshuffled. FFA has no teams (-1).
 function pickTeamFor(mapKey, modeKey) {
-  if (modeKey !== 'teams') return -1;
+  const targetMode = modeKey === 'domination' ? 'domination' : modeKey === 'teams' ? 'teams' : null;
+  if (!targetMode) return -1;
   const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
   let red = 0, blue = 0;
   for (const q of players.values()) {
-    if (q.mapKey !== mk || (q.modeKey || 'ffa') !== 'teams') continue;
+    if (q.mapKey !== mk || (q.modeKey || 'ffa') !== targetMode) continue;
     if (q.team === 0) red++; else if (q.team === 1) blue++;
   }
   if (red < blue) return 0;
@@ -128,8 +157,85 @@ function isEnemy(a, b) {
   if (!a || !b || a.mapKey !== b.mapKey) return false;
   const am = a.modeKey || 'ffa', bm = b.modeKey || 'ffa';
   if (am !== bm) return false;
-  if (am !== 'teams') return true;
+  if (am !== 'teams' && am !== 'domination') return true;
   return a.team !== b.team;
+}
+
+// ---------- domination (per-lobby zone state) ----------
+// One live state per map:domination lobby, created lazily and dropped
+// when its last player leaves. Capture: a sole present team progresses
+// its capTeam toward flipping the zone over DOM_CAPTURE_SEC; both
+// teams present holds progress; empty or owner-present decays it.
+// Scoring: 1 pt/sec per owned zone; first to DOM_WIN wins once, emits
+// dom_win, then capture+scoring freeze while play continues.
+const domLobbies = new Map();
+function getDomLobby(mapKey, modeKey) {
+  if (modeKey !== 'domination') return null;
+  const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
+  const k = lobbyKey(mk, 'domination');
+  let s = domLobbies.get(k);
+  if (!s) {
+    s = {
+      mapKey: mk,
+      zones: MAPS_REG[mk].domZones.map(z => ({ id: z.id, x: z.x, z: z.z, r: z.r, owner: -1, capTeam: -1, capProg: 0 })),
+      scores: [0, 0],
+      winner: -1,
+    };
+    domLobbies.set(k, s);
+  }
+  return s;
+}
+function domPayload(mapKey, modeKey) {
+  const s = getDomLobby(mapKey, modeKey);
+  if (!s) return null;
+  return {
+    zones: s.zones.map(z => ({ id: z.id, x: r3(z.x), z: r3(z.z), r: z.r, owner: z.owner, capTeam: z.capTeam, capProg: r3(z.capProg) })),
+    scores: [r3(s.scores[0]), r3(s.scores[1])],
+    winner: s.winner,
+  };
+}
+function stepDomination(dt) {
+  const active = new Set();
+  for (const p of players.values()) if ((p.modeKey || 'ffa') === 'domination') active.add(lobbyKey(p.mapKey, 'domination'));
+  for (const k of [...domLobbies.keys()]) if (!active.has(k)) domLobbies.delete(k);
+  for (const s of domLobbies.values()) {
+    if (s.winner >= 0) continue; // frozen after the win
+    for (const z of s.zones) {
+      let c0 = 0, c1 = 0;
+      for (const p of players.values()) {
+        if (p.dead || p.mapKey !== s.mapKey || (p.modeKey || 'ffa') !== 'domination') continue;
+        if (p.team !== 0 && p.team !== 1) continue;
+        const dx = p.pos.x - z.x, dz = p.pos.z - z.z;
+        if (dx * dx + dz * dz > z.r * z.r) continue;
+        if (p.team === 0) c0++; else c1++;
+      }
+      if (c0 > 0 && c1 > 0) {
+        // contested: hold progress, flip nothing
+      } else if (c0 + c1 === 0) {
+        z.capProg = Math.max(0, z.capProg - dt / DOM_CAPTURE_SEC);
+        if (z.capProg <= 0) z.capTeam = -1;
+      } else {
+        const t = c0 > 0 ? 0 : 1;
+        if (z.owner === t) {
+          z.capProg = Math.max(0, z.capProg - dt / DOM_CAPTURE_SEC);
+          if (z.capProg <= 0) z.capTeam = -1;
+        } else {
+          if (z.capTeam !== t) { z.capTeam = t; z.capProg = 0; }
+          z.capProg += dt / DOM_CAPTURE_SEC;
+          if (z.capProg >= 1) {
+            z.owner = t; z.capTeam = -1; z.capProg = 0;
+            pendingEvents.push({ k: 'dom_cap', zone: z.id, team: t, owner: t, mapKey: s.mapKey, modeKey: 'domination' });
+          }
+        }
+      }
+    }
+    for (const z of s.zones) if (z.owner === 0 || z.owner === 1) s.scores[z.owner] += dt;
+    if (s.scores[0] >= DOM_WIN || s.scores[1] >= DOM_WIN) {
+      const w = s.scores[0] >= s.scores[1] ? 0 : 1;
+      s.winner = w;
+      pendingEvents.push({ k: 'dom_win', team: w, winner: w, scores: [r3(s.scores[0]), r3(s.scores[1])], mapKey: s.mapKey, modeKey: 'domination' });
+    }
+  }
 }
 
 // ---------- small helpers ----------
@@ -208,7 +314,7 @@ function makePlayer(name, isBot, mapKey, modeKey) {
     name,
     isBot: !!isBot,
     mapKey: MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9',
-    modeKey: modeKey === 'teams' ? 'teams' : 'ffa',
+    modeKey: modeKey === 'domination' ? 'domination' : modeKey === 'teams' ? 'teams' : 'ffa',
     team: pickTeamFor(mapKey, modeKey),
     sock: null, // conn for humans
     pos: { x: 0, y: 0, z: 0 },
@@ -261,6 +367,7 @@ function createBot(mapKey, modeKey) {
     burstUntil: 0, pauseUntil: 0,
     strafeDir: 1, strafeUntil: 0,
     stuckAt: 0, stuckX: p.pos.x, stuckZ: p.pos.z, stuckTimer: 0,
+    zoneIdx: -1, zoneRetargetAt: 0,
   };
   pendingEvents.push({ k: 'spawn', id: p.id });
   return p;
@@ -399,15 +506,50 @@ function botThink(p) {
   } else {
     ai.targetId = null;
     const wps = MAPS_REG[p.mapKey].waypoints;
-    const wp = wps[ai.wpIdx % wps.length];
-    const dx = wp.x - p.pos.x, dz = wp.z - p.pos.z;
-    const dist = Math.sqrt(dx * dx + dz * dz);
-    if (dist < 2.5) {
-      ai.wpIdx = (ai.wpIdx + 1) % wps.length;
+    // Domination: contest the nearest zone not owned by this team
+    // (retarget every 3-5s). Other modes keep waypoint wandering.
+    let domGoal = null;
+    if (p.modeKey === 'domination') {
+      const ds = getDomLobby(p.mapKey, p.modeKey);
+      if (ds && ds.winner < 0) {
+        if (simTime >= ai.zoneRetargetAt || ai.zoneIdx < 0 || ai.zoneIdx >= ds.zones.length) {
+          let best = -1, bestD = Infinity;
+          ds.zones.forEach((z, zi) => {
+            if (z.owner === p.team) return;
+            const dd = Math.hypot(z.x - p.pos.x, z.z - p.pos.z);
+            if (dd < bestD) { bestD = dd; best = zi; }
+          });
+          ai.zoneIdx = best;
+          ai.zoneRetargetAt = simTime + 3 + Math.random() * 2;
+          if (best >= 0) {
+            const z = ds.zones[best];
+            let wi = 0, wd = Infinity;
+            MAPS_REG[p.mapKey].waypoints.forEach((w, idx) => { const dd = Math.hypot(w.x - z.x, w.z - z.z); if (dd < wd) { wd = dd; wi = idx; } });
+            ai.wpIdx = wi;
+          }
+        }
+        if (ai.zoneIdx >= 0) {
+          const z = ds.zones[ai.zoneIdx];
+          if (z.owner === p.team) ai.zoneIdx = -1; else domGoal = z;
+        }
+      }
+    }
+    if (domGoal) {
+      const dx = domGoal.x - p.pos.x, dz = domGoal.z - p.pos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist >= 2.5) { inp.yaw = Math.atan2(-dx, -dz); inp.pitch = 0; moveX = dx / dist; moveZ = dz / dist; }
+      else if (dist > 0.01) { inp.yaw = Math.atan2(-dx, -dz); inp.pitch = 0; }
     } else {
-      inp.yaw = Math.atan2(-dx, -dz);
-      inp.pitch = 0;
-      moveX = dx / dist; moveZ = dz / dist;
+      const wp = wps[ai.wpIdx % wps.length];
+      const dx = wp.x - p.pos.x, dz = wp.z - p.pos.z;
+      const dist = Math.sqrt(dx * dx + dz * dz);
+      if (dist < 2.5) {
+        ai.wpIdx = (ai.wpIdx + 1) % wps.length;
+      } else {
+        inp.yaw = Math.atan2(-dx, -dz);
+        inp.pitch = 0;
+        moveX = dx / dist; moveZ = dz / dist;
+      }
     }
     // stuck detection: skip waypoint + hop
     ai.stuckTimer += STEP;
@@ -416,6 +558,7 @@ function botThink(p) {
       ai.stuckX = p.pos.x; ai.stuckZ = p.pos.z; ai.stuckTimer = 0;
       if (moved < 0.6) {
         ai.wpIdx = (ai.wpIdx + 1) % wps.length;
+        ai.zoneRetargetAt = 0;
         inp.jump = true;
       }
     }
@@ -712,6 +855,8 @@ function step() {
     while (h.length > 1 && h[0].t < simTime - HISTORY_SECS - 0.2) h.shift();
   }
 
+  stepDomination(STEP);
+
   if (simTime >= nextBroadcastAt) {
     broadcastState();
     while (nextBroadcastAt <= simTime) nextBroadcastAt += 1 / BROADCAST_HZ;
@@ -729,7 +874,7 @@ function playerRow(p) {
     dead: !!p.dead,
     ads: !!p.ads,
     crouch: !!p.crouch,
-    team: p.modeKey === 'teams' ? (p.team === 1 ? 1 : 0) : -1,
+    team: (p.modeKey === 'teams' || p.modeKey === 'domination') ? (p.team === 1 ? 1 : 0) : -1,
   };
 }
 
@@ -738,6 +883,7 @@ function playerRow(p) {
 // Event lobby = subject player's current lobby (spawn/respawn: ev.id;
 // hit/kill: shooter ev.by); events whose actor is already gone drop.
 function eventLobbyKey(ev) {
+  if (ev && ev.mapKey && ev.modeKey) return lobbyKey(ev.mapKey, ev.modeKey);
   const id = ev.k === 'hit' || ev.k === 'kill' ? ev.by : ev.id;
   const pp = players.get(id);
   return pp ? lobbyKey(pp.mapKey, pp.modeKey) : null;
@@ -755,7 +901,7 @@ function broadcastState() {
     if (!conn.joined || conn.cleaned) continue;
     const k = lobbyKey(conn.mapKey, conn.modeKey);
     if (!msgByLobby[k]) {
-      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], events: evs.filter((ev) => eventLobbyKey(ev) === k) });
+      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], dom: conn.modeKey === 'domination' ? domPayload(conn.mapKey, conn.modeKey) : null, events: evs.filter((ev) => eventLobbyKey(ev) === k) });
     }
     sendText(conn, msgByLobby[k]);
   }
