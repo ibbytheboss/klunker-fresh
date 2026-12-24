@@ -82,6 +82,13 @@
   #hphud .dz.dz-active{background:rgba(255,196,77,.22);border-color:#ffc44d;color:#fff;box-shadow:0 0 0 1px rgba(255,196,77,.35)}
   #hphud .dz-score.red{color:#ff5348} #hphud .dz-score.blue{color:#4da3ff}
   #hphud .dz-win{color:#52ffa8;border-color:rgba(82,255,168,.6)} #hphud .dz-goal{color:var(--dim);font-size:10px}
+  #ctfhud{position:absolute;left:50%;top:52px;transform:translateX(-50%);display:flex;gap:6px;align-items:center;font-size:12px;font-weight:800;letter-spacing:.08em;background:rgba(8,11,16,.66);border:1px solid var(--line);border-radius:999px;padding:6px 12px}
+  #ctfhud.hidden{display:none}
+  #ctfhud .dz{padding:2px 8px;border-radius:999px;border:1px solid rgba(255,255,255,.25);color:var(--dim)}
+  #ctfhud .dz.z-red{color:#ff8a7a;border-color:rgba(255,83,72,.6)}
+  #ctfhud .dz.z-blue{color:#8ab8ff;border-color:rgba(77,163,255,.6)}
+  #ctfhud .dz-score.red{color:#ff5348} #ctfhud .dz-score.blue{color:#4da3ff}
+  #ctfhud .dz-win{color:#52ffa8;border-color:rgba(82,255,168,.6)} #ctfhud .dz-goal{color:var(--dim);font-size:10px}
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
   #fpscounter{position:absolute;right:20px;top:16px;font-size:13px;font-weight:800;color:#bfe9ff;background:rgba(8,11,16,.6);border:1px solid var(--line);border-radius:8px;padding:6px 10px;text-align:right}
   #fpscounter small{display:block;color:var(--dim);font-weight:600;font-size:10px;letter-spacing:.1em}
@@ -110,7 +117,7 @@
   .rowlabel{font-size:11px;font-weight:800;letter-spacing:.22em;color:var(--dim);margin:15px 0 8px}
   .cards{display:grid;gap:12px}
   #mapcards{grid-template-columns:repeat(3,1fr)}
-  #modecards{grid-template-columns:repeat(4,1fr)}
+  #modecards{grid-template-columns:repeat(5,1fr)}
   #wpncards{grid-template-columns:repeat(4,1fr)}
   .selcard{border:1px solid var(--line);border-radius:14px;padding:14px 15px;background:rgba(255,255,255,.03);text-align:left;transition:border-color .12s,background .12s,transform .12s}
   .selcard:hover{transform:translateY(-2px);border-color:rgba(255,255,255,.32)}
@@ -135,7 +142,7 @@
   #pause h2{font-size:32px;font-weight:900;margin-bottom:6px}
   #pause p{color:var(--dim);font-weight:600}
   @media (max-width:780px){#mapcards,#modecards{grid-template-columns:1fr}#wpncards{grid-template-columns:1fr 1fr}.logo h1{font-size:34px}#scoreboard{min-width:90vw}}
-  @media (max-width:780px){#hudmode{left:auto;right:12px;transform:none;top:12px;max-width:200px}#domhud{left:auto;right:12px;transform:none;top:104px;max-width:204px;flex-wrap:wrap;justify-content:center;font-size:10px;padding:5px 8px}#hphud{left:auto;right:12px;transform:none;top:104px;max-width:204px;flex-wrap:wrap;justify-content:center;font-size:10px;padding:5px 8px}}
+  @media (max-width:780px){#hudmode{left:auto;right:12px;transform:none;top:12px;max-width:200px}#domhud{left:auto;right:12px;transform:none;top:104px;max-width:204px;flex-wrap:wrap;justify-content:center;font-size:10px;padding:5px 8px}#hphud{left:auto;right:12px;transform:none;top:104px;max-width:204px;flex-wrap:wrap;justify-content:center;font-size:10px;padding:5px 8px}#ctfhud{left:auto;right:12px;transform:none;top:104px;max-width:204px;flex-wrap:wrap;justify-content:center;font-size:10px;padding:5px 8px}}
   @media (max-height:800px){
     #lobby .card{padding:16px 22px 14px}
     .logo h1{font-size:32px}
@@ -160,6 +167,7 @@
   <div id="hudmode" class="bots">BOTS ONLY</div>
   <div id="domhud" class="hidden"></div>
   <div id="hphud" class="hidden"></div>
+  <div id="ctfhud" class="hidden"></div>
   <div id="fpscounter" class="hidden">60 FPS<small>FRAME — ms</small></div>
   <div id="killfeed"></div>
   <div id="crosshair"><div class="ln n"></div><div class="ln s"></div><div class="ln w"></div><div class="ln e"></div><div class="ln dot"></div></div>
