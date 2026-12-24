@@ -1024,7 +1024,7 @@ class NetClient {
   constructor(url, handlers) {
     this.url = url; this.h = handlers || {};
     this.ws = null; this.open = false;
-    this.myId = null; this.welcomeMap = null; this.mapSlug = null; this.modeKey = 'ffa'; this._modeGiven = false;
+    this.myId = null; this.welcomeMap = null; this.mapSlug = null; this.modeKey = 'ffa'; this._modeGiven = false; this.dom = null;
     this.lastStateAt = 0; this.lastStatePlayers = 0; this.lastTick = -1;
     this.stateFresh = false;
     this.pingMs = null; this._pingSent = new Map();
@@ -1033,7 +1033,7 @@ class NetClient {
     this.latest = new Map();  // id -> player object (authoritative snapshot fields)
   }
   // map: slug string ('factory9'|'courtyard'|'pit'|'fourcorners') or {map: slug, mode}.
-  // mode: 'ffa' | 'teams' (aliases team/tdm), as 3rd arg or object field.
+  // mode: 'ffa' | 'teams' (aliases team/tdm) | 'domination' (alias dom), as 3rd arg or object field.
   // Omitted/null reuses the last connect() values (reconnect-safe); never given
   // -> no mode field is sent and the server defaults (ffa). Backward compatible.
   connect(name, map, mode) {
@@ -1045,7 +1045,7 @@ class NetClient {
     if (typeof md === 'string' && md) {
       this._modeGiven = true;
       const n = md.trim().toLowerCase().replace(/[\s_-]+/g, '');
-      this.modeKey = (n === 'teams' || n === 'team' || n === 'tdm') ? 'teams' : 'ffa';
+      this.modeKey = (n === 'domination' || n === 'dom') ? 'domination' : (n === 'teams' || n === 'team' || n === 'tdm') ? 'teams' : 'ffa';
     }
     try { this.ws = new WebSocket(this.url); } catch (e) { this._status(); return; }
     const ws = this.ws;
@@ -1059,8 +1059,8 @@ class NetClient {
       this._status();
     };
     ws.onmessage = (ev) => this._onMsg(ev.data);
-    ws.onclose = () => { this.open = false; this.stateFresh = false; this._status(); };
-    ws.onerror = () => { this.open = false; this.stateFresh = false; this._status(); };
+    ws.onclose = () => { this.open = false; this.stateFresh = false; this.dom = null; this._status(); };
+    ws.onerror = () => { this.open = false; this.stateFresh = false; this.dom = null; this._status(); };
   }
   close() { try { this.ws && this.ws.close(); } catch (e) {} this.ws = null; this.open = false; }
   _pingLoop() {
@@ -1092,7 +1092,7 @@ class NetClient {
       return;
     }
     if (m.t === 'welcome') {
-      this.myId = m.id; this.welcomeMap = m.map;
+      this.myId = m.id; this.welcomeMap = m.map; this.dom = (m.dom && typeof m.dom === 'object') ? m.dom : null;
       this.buffers.delete(this.myId); this.latest.delete(this.myId); // pre-welcome state may have buffered our own row
       if (this.h.onWelcome) this.h.onWelcome(m);
       this._status();
@@ -1101,6 +1101,7 @@ class NetClient {
     if (m.t === 'state') {
       this.lastStateAt = performance.now(); this.stateFresh = true;
       this.lastTick = m.tick;
+      this.dom = ('dom' in m) ? ((m.dom && typeof m.dom === 'object') ? m.dom : null) : this.dom;
       const now = this.lastStateAt;
       const players = Array.isArray(m.players) ? m.players : [];
       this.lastStatePlayers = players.length;
@@ -1134,6 +1135,7 @@ class NetClient {
       socketOpen: this.open,
       myId: this.myId,
       map: this.welcomeMap,
+      dom: this.dom,
     };
   }
   isLive() { return this.getStatus().live; }
@@ -1381,7 +1383,7 @@ window.addEventListener('error', (e) => { errors.push(String(e.message || e.type
 const G = {
   state: 'lobby', // lobby | playing
   time: 0, mapIdx: clamp(parseInt(params.get('map') || '0', 10) || 0, 0, MAPS.length - 1),
-  selMode: (/^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0), myTeam: -1,
+  selMode: (/^(domination|dom)$/i.test(params.get('mode') || '') ? 2 : /^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0), myTeam: -1, dom: null,
   map: null, player: makeEntity('me', 'Player', false), bots: [], remotes: new Map(),
   netMode: false, netStaleSince: 0, demo: params.has('auto') || params.has('autostart') || params.has('demo'),
   locked: false, started: false, fpsOn: params.has('fps'), scoreboardOn: false,
@@ -1406,7 +1408,7 @@ let netConnectedOnce = false;
 // Map slug sent on join, by lobby index: MAPS[0]=Factory 9, [1]=Courtyard, [2]=The Pit, [3]=Four Corners.
 const MAP_SLUGS = ['factory9', 'courtyard', 'pit', 'fourcorners'];
 function mapSlugForIdx(i) { return MAP_SLUGS[clamp(i, 0, MAPS.length - 1)] || 'factory9'; }
-const MODES = [{ key: 'ffa', name: 'FREE FOR ALL' }, { key: 'teams', name: 'TEAMS' }];
+const MODES = [{ key: 'ffa', name: 'FREE FOR ALL' }, { key: 'teams', name: 'TEAMS' }, { key: 'domination', name: 'DOMINATION' }];
 function modeKeyForIdx(i) { return MODES[clamp(i | 0, 0, MODES.length - 1)].key; }
 function normMapName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
 // Welcome/legacy/server map names or slugs -> local MAPS index, or -1.
@@ -1469,6 +1471,8 @@ function handleState(m) {
     if (G.h.onNetMode) G.h.onNetMode();
   }
   G.netStaleSince = 0;
+  if ('dom' in m) G.dom = (m.dom && typeof m.dom === 'object') ? m.dom : null; else if (net.dom) G.dom = net.dom;
+  try { renderDomHud(); } catch (e) {}
   // own player reconciliation: snap x/y/z/yaw from server
   const me = net.ownFromState(m);
   const pl = G.player;
@@ -1523,6 +1527,14 @@ function handleState(m) {
       if ((victimId || byId) === net.myId) sfx.spawn();
     } else if (ev.k === 'despawn') {
       const e = findEntity(victimId || byId); if (e) e.alive = false;
+    } else if (ev.k === 'dom_cap') {
+      const tn = ev.team === 0 ? 'RED' : ev.team === 1 ? 'BLUE' : '?';
+      centerMsg('ZONE ' + (ev.zone || '?') + ' CAPTURED BY ' + tn, 'DOMINATION', 1600);
+    } else if (ev.k === 'dom_win') {
+      const wTeam = (ev.winner === 0 || ev.team === 0) ? 0 : 1;
+      const wn = wTeam === 0 ? 'RED' : 'BLUE';
+      const sc = Array.isArray(ev.scores) ? ev.scores : [0, 0];
+      centerMsg(wTeam === G.myTeam ? 'VICTORY' : wn + ' WINS', 'RED ' + Math.floor(sc[0] || 0) + ' - ' + Math.floor(sc[1] || 0) + ' BLUE', 4500);
     }
   }
 }
@@ -2040,7 +2052,7 @@ function clearFx() {
 
 // ---------------- lobby ----------------
 G.selMap = G.mapIdx; G.selWeapon = clamp(parseInt(params.get('weapon') || '0', 10) || 0, 0, 3);
-G.selMode = (/^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0);
+G.selMode = (/^(domination|dom)$/i.test(params.get('mode') || '') ? 2 : /^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0);
 function buildLobby() {
   const mapWrap = $('mapcards'); mapWrap.innerHTML = '';
   const arts = [
@@ -2067,7 +2079,7 @@ function buildLobby() {
     MODES.forEach((m, i) => {
       const btn = document.createElement('button');
       btn.className = 'selcard' + (i === G.selMode ? ' on' : '');
-      btn.innerHTML = `<h4>${m.name}</h4><p>${['Everyone for themselves. Four weapons, zero allies.', 'Red vs Blue with bots filling every lobby. Friendly fire off.'][i]}</p>`;
+      btn.innerHTML = `<h4>${m.name}</h4><p>${['Everyone for themselves. Four weapons, zero allies.', 'Red vs Blue with bots filling every lobby. Friendly fire off.', 'Hold A, B and C. 1 pt/sec per zone, first to 100.'][i]}</p>`;
       btn.addEventListener('click', () => {
         G.selMode = i;
         [...modeWrap.children].forEach((c, j) => c.classList.toggle('on', j === i));
@@ -2138,7 +2150,7 @@ const hud = {
   speedline: $('speedline'), crosshair: $('crosshair'), hitmarker: $('hitmarker'), damagedir: $('damagedir'),
   dmgflash: $('dmgflash'), vignette: $('vignette'), adsfade: $('adsfade'), scopefx: $('scopefx'), speedfx: $('speedfx'), deathfx: $('deathfx'),
   centerMsg: $('center-msg'), scoreboard: $('scoreboard'), scorebody: $('scorebody'), fpscounter: $('fpscounter'),
-  hudmode: $('hudmode'), modebadge: $('modebadge'), modebadgeText: $('modebadge-text'), killfeed: $('killfeed'),
+  hudmode: $('hudmode'), domhud: $('domhud'), modebadge: $('modebadge'), modebadgeText: $('modebadge-text'), killfeed: $('killfeed'),
 };
 let hudCache = { hp: -1, ammo: -1, wpn: -1 };
 let hitmarkUntil = 0, dmgDirUntil = 0, dmgFlashA = 0;
@@ -2170,12 +2182,31 @@ function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<'
 function updateSlots() {
   WEAPONS.forEach((w, i) => { const el = $('slot' + i); if (el) el.classList.toggle('on', G.player.wpn === i); });
 }
+function renderDomHud() {
+  if (!hud.domhud) return;
+  const d = G.dom;
+  const show = !!(d && modeKeyForIdx(G.selMode) === 'domination');
+  hud.domhud.classList.toggle('hidden', !show);
+  if (!show) return;
+  const sc = Array.isArray(d.scores) ? d.scores : [0, 0];
+  const chips = (Array.isArray(d.zones) ? d.zones : []).map(z => {
+    const own = z.owner === 0 ? 'RED' : z.owner === 1 ? 'BLUE' : 'NEUTRAL';
+    const cap = (z.capTeam === 0 || z.capTeam === 1) ? ' - ' + (z.capTeam === 0 ? 'RED' : 'BLUE') + ' ' + Math.round((z.capProg || 0) * 100) + '%' : '';
+    const cls = z.owner === 0 ? 'z-red' : z.owner === 1 ? 'z-blue' : 'z-neutral';
+    return '<span class="dz ' + cls + '">' + esc(z.id || '?') + ' ' + own + cap + '</span>';
+  }).join('');
+  let extra = '';
+  if (d.winner === 0 || d.winner === 1) extra = '<span class="dz dz-win">' + (d.winner === G.myTeam ? 'VICTORY' : (d.winner === 0 ? 'RED' : 'BLUE') + ' WINS') + '</span>';
+  hud.domhud.innerHTML = '<span class="dz-score red">' + Math.floor(sc[0] || 0) + '</span>' + chips + '<span class="dz-score blue">' + Math.floor(sc[1] || 0) + '</span>' + extra + '<span class="dz-goal">FIRST TO 100</span>';
+}
 function updateModeBadge() {
   const activeMapName = (G.map && G.map.name) || (MAPS[G.mapIdx] && MAPS[G.mapIdx].name) || '';
   if (activeMapName) $('maptag').textContent = activeMapName.toUpperCase();
   const st = net.getStatus();
   const connecting = net.open && !st.live;
-  const modeName = modeKeyForIdx(G.selMode) === 'teams' ? ('TEAMS' + (G.myTeam === 0 ? ' · RED' : G.myTeam === 1 ? ' · BLUE' : '')) : 'FREE FOR ALL';
+  const mk = modeKeyForIdx(G.selMode);
+  const teamSuffix = G.myTeam === 0 ? ' · RED' : G.myTeam === 1 ? ' · BLUE' : '';
+  const modeName = mk === 'domination' ? ('DOMINATION' + teamSuffix) : mk === 'teams' ? ('TEAMS' + teamSuffix) : 'FREE FOR ALL';
   let text, live = false;
   if (st.live) { live = true; text = `LIVE MULTIPLAYER — ${st.players} PLAYER${st.players === 1 ? '' : 'S'}${activeMapName ? ' · ' + activeMapName.toUpperCase() : ''} · ${modeName}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}`; }
   else if (connecting) text = 'CONNECTING… (BOTS UNTIL SERVER STATE)';
@@ -2196,7 +2227,7 @@ function refreshScoreboard() {
     rows = [{ name: G.player.name, team: -1, k: G.player.kills, d: G.player.deaths, hp: G.player.alive ? Math.round(G.player.hp) : 0, ping: '--', me: true, dead: !G.player.alive }]
       .concat(G.bots.map(b => ({ name: b.name, team: -1, k: b.kills, d: b.deaths, hp: b.alive ? Math.round(b.hp) : 0, ping: '--', me: false, dead: !b.alive })));
   }
-  if (modeKeyForIdx(G.selMode) === 'teams') rows.sort((a, b) => ((a.team < 0 ? 2 : a.team) - (b.team < 0 ? 2 : b.team)) || b.k - a.k || a.d - b.d);
+  if (modeKeyForIdx(G.selMode) === 'teams' || modeKeyForIdx(G.selMode) === 'domination') rows.sort((a, b) => ((a.team < 0 ? 2 : a.team) - (b.team < 0 ? 2 : b.team)) || b.k - a.k || a.d - b.d);
   else rows.sort((a, b) => b.k - a.k || a.d - b.d);
   hud.scorebody.innerHTML = rows.map(r => `<tr class="${r.me ? 'me' : ''} ${r.dead ? 'dead' : ''}"><td>${esc(r.name)}</td><td>${r.team === 0 ? 'RED' : r.team === 1 ? 'BLUE' : '—'}</td><td>${r.k}</td><td>${r.d}</td><td>${r.hp}</td><td>${r.ping}</td></tr>`).join('');
 }
@@ -2228,8 +2259,18 @@ function drawMinimap() {
   g.drawImage(mmStatic, 0, 0);
   const pt = (x, z) => [v.ox + (x - v.minX) * v.scale, v.oy + (z - v.minZ) * v.scale];
   const dot = (x, z, col, r) => { const p = pt(x, z); g.fillStyle = col; g.beginPath(); g.arc(p[0], p[1], r, 0, 7); g.fill(); };
-  const teamsOn = modeKeyForIdx(G.selMode) === 'teams';
+  const teamsOn = modeKeyForIdx(G.selMode) === 'teams' || modeKeyForIdx(G.selMode) === 'domination';
   const dotCol = (tm) => teamsOn ? (tm === 0 ? '#ff5348' : tm === 1 ? '#4da3ff' : '#ffffff') : '#ff5348';
+  if (G.dom && Array.isArray(G.dom.zones)) {
+    for (const z of G.dom.zones) {
+      const c = pt(z.x, z.z), rr = Math.max(4, (z.r || 6) * v.scale);
+      g.beginPath(); g.arc(c[0], c[1], rr, 0, Math.PI * 2);
+      g.fillStyle = z.owner === 0 ? 'rgba(255,83,72,0.20)' : z.owner === 1 ? 'rgba(77,163,255,0.20)' : 'rgba(255,255,255,0.08)'; g.fill();
+      g.strokeStyle = z.owner === 0 ? '#ff5348' : z.owner === 1 ? '#4da3ff' : 'rgba(255,255,255,0.75)'; g.lineWidth = 1.5; g.stroke();
+      if (z.capTeam === 0 || z.capTeam === 1) { g.beginPath(); g.arc(c[0], c[1], rr, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * clamp(z.capProg || 0, 0, 1)); g.strokeStyle = z.capTeam === 0 ? '#ff8a7a' : '#8ab8ff'; g.lineWidth = 3; g.stroke(); }
+      g.fillStyle = '#fff'; g.font = '800 9px system-ui'; g.textAlign = 'center'; g.fillText(z.id || '?', c[0], c[1] + 3);
+    }
+  }
   if (G.netMode) { for (const e of G.remotes.values()) if (e.alive) dot(e.pos.x, e.pos.z, dotCol(e.team), 3); }
   else for (const b of G.bots) if (b.alive) dot(b.pos.x, b.pos.z, '#ff5348', 3);
   const me = G.player, p = pt(me.pos.x, me.pos.z);
