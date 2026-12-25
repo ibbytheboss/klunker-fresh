@@ -664,7 +664,7 @@ class Renderer {
 }
 
 /* ===== src/maps.js ===== */
-// Five box-layout maps built fresh from my own design. Boxes are authored
+// Six box-layout maps built fresh from my own design. Boxes are authored
 // as {x,z center, baseY(bottom), sx,sy,sz, tile, tint} and converted to the
 // renderer's center-based boxes. Colliders are the same AABBs.
 
@@ -905,7 +905,63 @@ function switchyard() {
   };
 }
 
-const MAPS = [factory(), courtyard(), arena(), fourcorners(), switchyard()];
+function skyline() {
+  const L = [];
+  B(L, 0, -1, 0, 80, 1, 80, T.DARK);                            // roof court slab
+  wall(L, 0, -37, 80, 4, 'x', T.PANEL); wall(L, 0, 37, 80, 4, 'x', T.PANEL);
+  wall(L, -37, 0, 80, 4, 'z', T.PANEL); wall(L, 37, 0, 80, 4, 'z', T.PANEL);
+  B(L, 0, 4, -37, 80, 0.5, 1.4, T.TRIM); B(L, 0, 4, 37, 80, 0.5, 1.4, T.TRIM);
+  B(L, -37, 4, 0, 1.4, 0.5, 80, T.TRIM); B(L, 37, 4, 0, 1.4, 0.5, 80, T.TRIM);
+  // central helipad deck with low lip (top 1.0, below graph ray height)
+  B(L, 0, 0, 0, 8, 0.8, 8, T.CHECKER);
+  B(L, 0, 0.8, -3.6, 6.4, 0.2, 0.8, T.TRIM); B(L, 0, 0.8, 3.6, 6.4, 0.2, 0.8, T.TRIM);
+  B(L, -3.6, 0.8, 0, 0.8, 0.2, 8, T.TRIM); B(L, 3.6, 0.8, 0, 0.8, 0.2, 8, T.TRIM);
+  // corner roof pads (jumpable 1.2 tops) with an AC crate on the outer edge
+  [[-21,-21],[21,-21],[-21,21],[21,21]].forEach(p => {
+    B(L, p[0], 0, p[1], 8, 1.2, 8, T.ROOF);
+    crate(L, p[0], p[1] > 0 ? 24 : -24, 1.2, 1.2, T.METAL);
+  });
+  // corner water towers (tall unrouted decoration behind the corner spawns)
+  [[-34,-34],[34,-34],[-34,34],[34,34]].forEach(p => {
+    B(L, p[0], 0, p[1], 3, 3.6, 3, T.RUST);
+    B(L, p[0], 3.6, p[1], 3.8, 0.4, 3.8, T.TRIM);
+  });
+  // overhead bridge slabs linking the north/south/east/west roof sections
+  B(L, 0, 3.6, -21, 18, 0.4, 2.4, T.METAL); B(L, 0, 3.6, 21, 18, 0.4, 2.4, T.METAL);
+  B(L, -26, 2.4, 0, 2.4, 0.4, 18, T.METAL); B(L, 26, 2.4, 0, 2.4, 0.4, 18, T.METAL);
+  // AC units: paired low units with a crate stack between (jumpable 1.2 tops)
+  [[21,-10],[21,10],[-21,-10],[-21,10]].forEach(p => {
+    B(L, p[0], 0, p[1] - 2.4, 8, 1.2, 2.6, T.RUST);
+    B(L, p[0], 0, p[1] + 2.4, 8, 1.2, 2.6, T.PANEL);
+    stack(L, p[0], p[1], 2, 1.2, T.WOOD);
+  });
+  [[-10,21],[10,21],[-10,-21],[10,-21]].forEach(p => {
+    B(L, p[0] - 2.4, 0, p[1], 2.6, 1.2, 8, T.METAL);
+    B(L, p[0] + 2.4, 0, p[1], 2.6, 1.2, 8, T.RUST);
+    stack(L, p[0], p[1], 2, 1.2, T.METAL);
+  });
+  // inner blocks: crossed AC pairs with a crate stack and low wall cover
+  [[-8,-8],[8,-8],[-8,8],[8,8]].forEach(p => {
+    const sx = p[0] > 0 ? 1 : -1, sz = p[1] > 0 ? 1 : -1;
+    B(L, p[0] - sx * 1, 0, p[1] - sz * 1.8, 6, 1.2, 2.6, T.PANEL);
+    B(L, p[0] + sx * 3.7, 0, p[1] + sz * 1.8, 2.6, 1.2, 6, T.RUST);
+    crate(L, p[0] - sx * 3.4, p[1] + sz * 3.4, 0, 1.2, T.WOOD);
+    B(L, p[0] - sx * 2, 0, p[1] + sz * 4.4, 5, 1.1, 0.6, T.CONCRETE);
+  });
+  // parapet apron: low walls, singles and benches inside the perimeter
+  [[-19,-33],[19,-33],[-19,33],[19,33]].forEach(p => B(L, p[0], 0, p[1], 6, 1.1, 0.6, T.CONCRETE));
+  [[-33,-19],[-33,19],[33,-19],[33,19]].forEach(p => B(L, p[0], 0, p[1], 0.6, 1.1, 6, T.CONCRETE));
+  [[-27,-33],[27,-33],[-27,33],[27,33]].forEach(p => crate(L, p[0], p[1], 0, 1.2, T.WOOD));
+  [[-14,-33],[14,-33],[-14,33],[14,33]].forEach(p => B(L, p[0], 0, p[1], 4, 0.5, 1.2, T.WOOD));
+  return {
+    name: 'Skyline', boxes: L, bounds: { minX: -36, maxX: 36, minZ: -36, maxZ: 36 },
+    sky: { top: [0.14,0.30,0.52], horizon: [0.82,0.66,0.50], ground: [0.34,0.32,0.30], fog: [0.76,0.68,0.60], fogNear: 44, fogFar: 140, sunDir: [-0.55,0.7,0.4], sunColor: [1.12,0.96,0.74], radius: 58 },
+    spawns: [[-30,-30],[30,-30],[-30,30],[30,30],[0,-30],[0,30],[-30,0],[30,0]].map(p => ({ x: p[0], y: 0, z: p[1], yaw: Math.atan2(p[0], p[1]) })),
+        waypoints: [[-28, 0, -28], [-14, 0, -28], [0, 0, -28], [14, 0, -28], [28, 0, -28], [28, 0, -14], [14, 0, -14], [0, 0, -14], [0, 0.8, 0], [14, 0, 0], [21.6, 0, 0], [28, 0, 0], [28, 0, 14], [14, 0, 14], [14, 0, 28], [0, 0, 28], [0, 0, 14], [-14, 0, 14], [-14, 0, 28], [-28, 0, 28], [-28, 0, 14], [-28, 0, 0], [-21.6, 0, 0], [-14, 0, 0], [-14, 0, -14], [-28, 0, -14]],
+  };
+}
+
+const MAPS = [factory(), courtyard(), arena(), fourcorners(), switchyard(), skyline()];
 
 // ---- collision helpers over AABBs {minX..maxZ} precomputed per map ----
 function prepareMap(map) {
@@ -1460,8 +1516,8 @@ const net = new NetClient(serverUrl, {
 });
 let netConnectedOnce = false;
 
-// Map slug sent on join, by lobby index: MAPS[0]=Factory 9, [1]=Courtyard, [2]=The Pit, [3]=Four Corners, [4]=Switchyard.
-const MAP_SLUGS = ['factory9', 'courtyard', 'pit', 'fourcorners', 'switchyard'];
+// Map slug sent on join, by lobby index: MAPS[0]=Factory 9, [1]=Courtyard, [2]=The Pit, [3]=Four Corners, [4]=Switchyard, [5]=Skyline.
+const MAP_SLUGS = ['factory9', 'courtyard', 'pit', 'fourcorners', 'switchyard', 'skyline'];
 function mapSlugForIdx(i) { return MAP_SLUGS[clamp(i, 0, MAPS.length - 1)] || 'factory9'; }
 const MODES = [{ key: 'ffa', name: 'FREE FOR ALL' }, { key: 'teams', name: 'TEAMS' }, { key: 'domination', name: 'DOMINATION' }, { key: 'hardpoint', name: 'HARDPOINT' }, { key: 'ctf', name: 'CAPTURE THE FLAG' }, { key: 'gungame', name: 'GUN GAME' }];
 const GUN_LADDER = [1, 0, 2, 3]; // numeric weapon ids: SMG, Rifle, Shotgun, Sniper
@@ -1471,7 +1527,7 @@ function normMapName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9
 function matchMapIdx(nameOrSlug) {
   const n = normMapName(nameOrSlug);
   if (!n) return -1;
-  const alias = { factory9: 0, factory: 0, courtyard: 1, pit: 2, thepit: 2, arena: 2, fourcorners: 3, fourcorner: 3, corners: 3, switchyard: 4 };
+  const alias = { factory9: 0, factory: 0, courtyard: 1, pit: 2, thepit: 2, arena: 2, fourcorners: 3, fourcorner: 3, corners: 3, switchyard: 4, skyline: 5, sky: 5 };
   if (n in alias) return alias[n];
   const exact = MAPS.findIndex(mp => normMapName(mp.name) === n);
   if (exact >= 0) return exact;
@@ -1487,7 +1543,7 @@ function adoptServerMap(wm) {
   let minX = 1e9, maxX = -1e9, minZ = 1e9, maxZ = -1e9;
   for (const b of boxes) { minX = Math.min(minX, b.x - b.sx / 2); maxX = Math.max(maxX, b.x + b.sx / 2); minZ = Math.min(minZ, b.z - b.sz / 2); maxZ = Math.max(maxZ, b.z + b.sz / 2); }
   // Match the server map to a local MAPS entry by normalized name first, then by
-  // unique box count (93/78/110/88/97). The matched entry supplies sky/waypoints/name;
+  // unique box count (93/78/110/88/97/98). The matched entry supplies sky/waypoints/name;
   // the server boxes above remain the rendered geometry/collision.
   let mapIdx = matchMapIdx(wm.name);
   if (mapIdx < 0) {
@@ -2161,11 +2217,12 @@ function buildLobby() {
     'linear-gradient(135deg,#2b2118,#7a4a30 50%,#241a14),repeating-linear-gradient(90deg,transparent 0 18px,rgba(255,180,100,.12) 18px 19px)',
     'linear-gradient(135deg,#123a3f,#1d6a63 50%,#0d2b33),repeating-linear-gradient(90deg,transparent 0 14px,rgba(0,0,0,.25) 14px 15px)',
     'linear-gradient(135deg,#3a2c1c,#8a6a3d 50%,#2c2114),repeating-linear-gradient(0deg,transparent 0 10px,rgba(0,0,0,.3) 10px 11px)',
+    'linear-gradient(135deg,#2e3d55,#6d7f9a 50%,#1d2736),repeating-linear-gradient(90deg,transparent 0 12px,rgba(0,0,0,.28) 12px 13px)',
   ];
   MAPS.forEach((m, i) => {
     const btn = document.createElement('button');
     btn.className = 'selcard' + (i === G.selMap ? ' on' : '');
-    btn.innerHTML = `<div class="mapart" style="background:${arts[i]}"></div><h4>${m.name}</h4><p>${['Industrial lanes, catwalks and a central silo yard. Slide under the crane.','Sun-baked plaza with arches, towers and fountain cover.','A pit of pillars and rings at sunset. Pure aim, no hiding.','Cross lanes and corner forts. Hold the centre, watch the flanks.','Freight rows and switch gantries over clear lanes. Centre cross holds the fight.'][i]}</p>`;
+    btn.innerHTML = `<div class="mapart" style="background:${arts[i]}"></div><h4>${m.name}</h4><p>${['Industrial lanes, catwalks and a central silo yard. Slide under the crane.','Sun-baked plaza with arches, towers and fountain cover.','A pit of pillars and rings at sunset. Pure aim, no hiding.','Cross lanes and corner forts. Hold the centre, watch the flanks.','Freight rows and switch gantries over clear lanes. Centre cross holds the fight.','Rooftop helipad and bridge decks over the court. Hold the pads, watch the lanes.'][i]}</p>`;
     btn.addEventListener('click', () => {
       G.selMap = i; G.mapIdx = i;
       [...mapWrap.children].forEach((c, j) => c.classList.toggle('on', j === i));
