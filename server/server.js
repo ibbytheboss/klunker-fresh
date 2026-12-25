@@ -7,13 +7,13 @@
  * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
  *
  * Protocol (EXACT):
- *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners'|'switchyard' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'hardpoint'|'hp'|'ctf'|'capture'|'ffa', missing/unknown -> ffa
+ *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners'|'switchyard' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'hardpoint'|'hp'|'ctf'|'capture'|'gungame'|'gun'|'ffa', missing/unknown -> ffa
  *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
  *             {t:'ping',ts}
  *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
- *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],dom:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner},hp:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner,active,rotIn},ctf:null|{scores:[red,blue],winner,winTarget,bases:{red:{x,z},blue:{x,z}},flags:[{team,state,carrierId,x,z}]},
+ *             {t:'state',tick,players:[{id,name,x,y,z,yaw,pitch,hp,wpn,dead,ads,crouch,team}],dom:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner},hp:null|{zones:[{id,x,z,r,owner,capTeam,capProg}],scores:[red,blue],winner,active,rotIn},ctf:null|{scores:[red,blue],winner,winTarget,bases:{red:{x,z},blue:{x,z}},flags:[{team,state,carrierId,x,z}]},gun:null|{winner,winStage,ladder:[1,0,2,3]},
  *              events:[{k:'hit',by,target,dmg,head},{k:'kill',by,target,wpn,head},
- *                      {k:'spawn',id},{k:'respawn',id},{k:'dom_cap',zone,team},{k:'dom_win',team,winner,scores},{k:'hp_cap',zone,team},{k:'hp_win',team,winner,scores},{k:'ctf_pickup',flag,by,team},{k:'ctf_drop',flag,by},{k:'ctf_return',flag,by},{k:'ctf_capture',flag,team,by,scores},{k:'ctf_win',team,winner,scores}]}
+ *                      {k:'spawn',id},{k:'respawn',id},{k:'dom_cap',zone,team},{k:'dom_win',team,winner,scores},{k:'hp_cap',zone,team},{k:'hp_win',team,winner,scores},{k:'ctf_pickup',flag,by,team},{k:'ctf_drop',flag,by},{k:'ctf_return',flag,by},{k:'ctf_capture',flag,team,by,scores},{k:'ctf_win',team,winner,scores},{k:'gun_advance',by,target,stage,wpn},{k:'gun_demote',id,by,target,stage,wpn},{k:'gun_win',winner,by,target,stage,wpn}]}
  *             {t:'pong',ts}
  *
  * Authority: inputs-only. The server NEVER reads client-sent position,
@@ -154,13 +154,14 @@ function resolveMapKey(raw) {
 }
 
 // Join mode resolution: 'teams' (aliases team/tdm), 'domination'
-// (alias dom), 'hardpoint' (alias hp), 'ctf' (alias capture) or 'ffa', case/space-insensitive. Anything unknown/
+// (alias dom), 'hardpoint' (alias hp), 'ctf' (alias capture), 'gungame' (alias gun) or 'ffa', case/space-insensitive. Anything unknown/
 // non-string -> ffa, so a client that sends no mode plays exactly
 // the original free-for-all.
 function resolveModeKey(raw) {
   if (typeof raw !== 'string') return 'ffa';
   const s = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
   if (s === 'ctf' || s === 'capture') return 'ctf';
+  if (s === 'gungame' || s === 'gun') return 'gungame';
   if (s === 'hardpoint' || s === 'hp') return 'hardpoint';
   if (s === 'domination' || s === 'dom') return 'domination';
   if (s === 'teams' || s === 'team' || s === 'tdm') return 'teams';
@@ -170,7 +171,7 @@ function resolveModeKey(raw) {
 // bots, spawns or shots even on the same map.
 function lobbyKey(mapKey, modeKey) {
   const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
-  return mk + ':' + (modeKey === 'ctf' ? 'ctf' : modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa');
+  return mk + ':' + (modeKey === 'gungame' ? 'gungame' : modeKey === 'ctf' ? 'ctf' : modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa');
 }
 // Balanced team for a new lobby member: smaller team wins, ties are
 // random. Existing players are never reshuffled. FFA has no teams (-1).
@@ -506,6 +507,55 @@ function normalizeWpn(w, fallback) {
   return fallback || 'rifle';
 }
 
+// ---------- gun game (per-lobby winner state) ----------
+// One live state per map:gungame lobby, created lazily and dropped
+// when its last player leaves. Ladder by NUMERIC weapon id:
+// stage0=1 SMG, stage1=0 Rifle, stage2=2 Shotgun, stage3=3 Sniper.
+// A kill inside the canonical alive-flip guard (shoot()) advances
+// the killer one stage; a death demotes the victim one stage
+// (min 0). A kill made while at the win stage sets the lobby
+// winner once and freezes progression (play/shooting continue).
+// State key `gun` was verified unused before this slice (the only
+// `gun` hits in shipped code were client viewmodel comments).
+const GUN_LADDER = [1, 0, 2, 3];
+const _GUN_WIN_RAW = parseInt(process.env.KLUNKER_GUN_WIN_STAGE || '3', 10);
+const GUN_WIN_STAGE = clamp(Number.isFinite(_GUN_WIN_RAW) ? _GUN_WIN_RAW : 3, 0, 3); // env is a test seam only; shipped default 3 (Sniper kill wins). Finite-checked so the '0' seam stays 0 instead of being swallowed by `|| 3`.
+const gunLobbies = new Map();
+function getGunLobby(mapKey, modeKey) {
+  if (modeKey !== 'gungame') return null;
+  const mk = MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9';
+  const k = lobbyKey(mk, 'gungame');
+  let s = gunLobbies.get(k);
+  if (!s) {
+    s = { mapKey: mk, winner: -1 };
+    gunLobbies.set(k, s);
+  }
+  return s;
+}
+function gunPayload(mapKey, modeKey) {
+  const s = getGunLobby(mapKey, modeKey);
+  if (!s) return null;
+  return { winner: s.winner, winStage: GUN_WIN_STAGE, ladder: GUN_LADDER.slice() };
+}
+function pruneGunLobbies() {
+  const active = new Set();
+  for (const p of players.values()) if ((p.modeKey || 'ffa') === 'gungame') active.add(lobbyKey(p.mapKey, 'gungame'));
+  for (const k of [...gunLobbies.keys()]) if (!active.has(k)) gunLobbies.delete(k);
+}
+// Force a gungame player's weapon to their ladder stage. The server
+// keeps NO ammo/mag state (verified by grep: ammo exists only in
+// client src/main.js, which adopts the server wpn and refills that
+// weapon's magazine on change), so forcing wpn is the whole server
+// refill; nextFireAt is intentionally left unchanged.
+function applyGunWeapon(p) {
+  if (!p || (p.modeKey || 'ffa') !== 'gungame') return p ? p.wpn : null;
+  const stage = clamp(p.gunStage || 0, 0, GUN_LADDER.length - 1);
+  p.gunStage = stage;
+  p.wpn = WPN_BY_NUM[GUN_LADDER[stage]];
+  p.lastWpn = p.wpn;
+  return p.wpn;
+}
+
 // ---------- game state ----------
 let nextId = 1;
 let tickCount = 0;
@@ -560,6 +610,9 @@ function spawnPlayer(p) {
   p.prevSlide = false;
   p.prevFire = false;
   resetHistory(p);
+  // Gun Game: re-force the stage weapon at spawn/respawn. gunStage
+  // itself is NOT reset here, so a death demote persists.
+  if ((p.modeKey || 'ffa') === 'gungame') applyGunWeapon(p);
 }
 
 function makePlayer(name, isBot, mapKey, modeKey) {
@@ -568,7 +621,7 @@ function makePlayer(name, isBot, mapKey, modeKey) {
     name,
     isBot: !!isBot,
     mapKey: MAP_KEYS.indexOf(mapKey) !== -1 ? mapKey : 'factory9',
-    modeKey: modeKey === 'ctf' ? 'ctf' : modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa',
+    modeKey: modeKey === 'gungame' ? 'gungame' : modeKey === 'ctf' ? 'ctf' : modeKey === 'domination' ? 'domination' : modeKey === 'hardpoint' ? 'hardpoint' : modeKey === 'teams' ? 'teams' : 'ffa',
     team: pickTeamFor(mapKey, modeKey),
     sock: null, // conn for humans
     pos: { x: 0, y: 0, z: 0 },
@@ -591,6 +644,7 @@ function makePlayer(name, isBot, mapKey, modeKey) {
     rttMs: 60,
     history: [],
     respawnAt: 0,
+    gunStage: 0, // Gun Game ladder stage (harmless in other modes; persists across respawn)
     lastAttackerId: null,
     ai: null,
   };
@@ -613,6 +667,7 @@ function createBot(mapKey, modeKey) {
   const cycle = ['rifle', 'smg', 'rifle', 'shotgun', 'smg', 'rifle', 'sniper'];
   p.wpn = cycle[p.id % cycle.length];
   p.lastWpn = p.wpn;
+  if ((p.modeKey || 'ffa') === 'gungame') applyGunWeapon(p); // stage 0 SMG, not the free cycle
   p.rttMs = 30 + (p.id % 5) * 8;
   p.ai = {
     wpIdx: Math.floor(Math.random() * MAPS_REG[p.mapKey].waypoints.length),
@@ -689,6 +744,7 @@ function rayVsMap(boxes, o, d, maxT) {
 function botThink(p) {
   const ai = p.ai;
   const inp = { yaw: p.yaw, pitch: p.pitch, mx: 0, mz: 0, jump: false, crouch: false, slide: false, fire: false, wpn: p.wpn, ads: false };
+  if ((p.modeKey || 'ffa') === 'gungame') inp.wpn = applyGunWeapon(p); // forced ladder weapon
   const eye = { x: p.pos.x, y: p.pos.y + EYE_H, z: p.pos.z };
 
   // acquire nearest visible alive opponent
@@ -917,9 +973,15 @@ function stepPlayer(p, dt) {
   p.pitch = clamp(isNum(inp.pitch) ? inp.pitch : p.pitch, -1.45, 1.45);
   const wasGrounded = p.grounded;
 
-  // weapon switch (validated ids only)
-  const w = normalizeWpn(inp.wpn, p.wpn);
-  if (w !== p.wpn) { p.wpn = w; p.nextFireAt = Math.max(p.nextFireAt, simTime + 0.15); }
+  // weapon switch (validated ids only). Gun Game: the server-side
+  // ladder stage is the sole authority and client/bot input wpn is
+  // ignored here (and only here -- every other mode is shipped).
+  if ((p.modeKey || 'ffa') === 'gungame') {
+    applyGunWeapon(p);
+  } else {
+    const w = normalizeWpn(inp.wpn, p.wpn);
+    if (w !== p.wpn) { p.wpn = w; p.nextFireAt = Math.max(p.nextFireAt, simTime + 0.15); }
+  }
   p.crouch = !!inp.crouch;
   p.ads = !!inp.ads;
 
@@ -1100,6 +1162,30 @@ function shoot(p) {
     bestP.input.fire = false;
     bestP.respawnAt = simTime + RESPAWN_DELAY;
     pendingEvents.push({ k: 'kill', by: p.id, target: bestP.id, wpn: (p.wpn in WPN_TO_NUM ? WPN_TO_NUM[p.wpn] : 0), head: bestHead });
+    // Gun Game progression: INSIDE the hp<=0 alive-flip guard above,
+    // so it fires exactly once per death (never per hit / per pellet;
+    // remaining shotgun pellets break out below once dead).
+    if ((p.modeKey || 'ffa') === 'gungame') {
+      const gl = getGunLobby(p.mapKey, p.modeKey);
+      if (gl && gl.winner < 0) { // frozen after the win: no advance/demote
+        const killer = p, victim = bestP;
+        const selfKill = !killer || killer === victim; // no shipped self/world damage path exists; defensive demote-only
+        if (!selfKill && (killer.gunStage || 0) >= GUN_WIN_STAGE) {
+          gl.winner = killer.id;
+          pendingEvents.push({ k: 'gun_win', winner: killer.id, by: killer.id, target: victim.id, stage: killer.gunStage || 0, wpn: GUN_LADDER[clamp(killer.gunStage || 0, 0, GUN_LADDER.length - 1)], mapKey: killer.mapKey, modeKey: 'gungame' });
+        } else if (!selfKill) {
+          const ns = Math.min((killer.gunStage || 0) + 1, GUN_LADDER.length - 1);
+          killer.gunStage = ns;
+          const kw = applyGunWeapon(killer);
+          pendingEvents.push({ k: 'gun_advance', by: killer.id, target: victim.id, stage: ns, wpn: WPN_TO_NUM[kw], mapKey: killer.mapKey, modeKey: 'gungame' });
+        }
+        // Victim demote: exactly once per death, before any respawn.
+        const vs = Math.max(0, (victim.gunStage || 0) - 1);
+        victim.gunStage = vs;
+        const vw = applyGunWeapon(victim);
+        pendingEvents.push({ k: 'gun_demote', id: victim.id, by: selfKill ? null : killer.id, target: victim.id, stage: vs, wpn: WPN_TO_NUM[vw], mapKey: victim.mapKey, modeKey: 'gungame' });
+      }
+    }
   }
   if (bestP && bestP.dead) break; // target down: remaining pellets held
   } // pellet loop
@@ -1148,6 +1234,7 @@ function step() {
   stepDomination(STEP);
   stepHardpoint(STEP);
   stepCtf(STEP);
+  pruneGunLobbies();
 
   if (simTime >= nextBroadcastAt) {
     broadcastState();
@@ -1193,7 +1280,7 @@ function broadcastState() {
     if (!conn.joined || conn.cleaned) continue;
     const k = lobbyKey(conn.mapKey, conn.modeKey);
     if (!msgByLobby[k]) {
-      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], dom: conn.modeKey === 'domination' ? domPayload(conn.mapKey, conn.modeKey) : null, hp: conn.modeKey === 'hardpoint' ? hpPayload(conn.mapKey, conn.modeKey) : null, ctf: conn.modeKey === 'ctf' ? ctfPayload(conn.mapKey, conn.modeKey) : null, events: evs.filter((ev) => eventLobbyKey(ev) === k) });
+      msgByLobby[k] = JSON.stringify({ t: 'state', tick: tickCount, players: rowsByLobby[k] || [], dom: conn.modeKey === 'domination' ? domPayload(conn.mapKey, conn.modeKey) : null, hp: conn.modeKey === 'hardpoint' ? hpPayload(conn.mapKey, conn.modeKey) : null, ctf: conn.modeKey === 'ctf' ? ctfPayload(conn.mapKey, conn.modeKey) : null, gun: conn.modeKey === 'gungame' ? gunPayload(conn.mapKey, conn.modeKey) : null, events: evs.filter((ev) => eventLobbyKey(ev) === k) });
     }
     sendText(conn, msgByLobby[k]);
   }
