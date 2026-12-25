@@ -7,7 +7,7 @@
  * Pure WebSocket on PORT (default 8080). GET /health -> {ok:true,players:N}.
  *
  * Protocol (EXACT):
- *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners'|'switchyard' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'hardpoint'|'hp'|'ctf'|'capture'|'gungame'|'gun'|'ffa', missing/unknown -> ffa
+ *   client -> server {t:'join',name,map?,mode?}  map: 'factory9'|'courtyard'|'pit'|'fourcorners'|'switchyard'|'skyline' (or display names); missing/unknown -> factory9; mode: 'teams'|'tdm'|'domination'|'dom'|'hardpoint'|'hp'|'ctf'|'capture'|'gungame'|'gun'|'ffa', missing/unknown -> ffa
  *             {t:'input',seq,yaw,pitch,mx,mz,jump,crouch,slide,fire,wpn,ads}
  *             {t:'ping',ts}
  *   server -> client {t:'welcome',id,map:{name,boxes,spawns}}
@@ -72,7 +72,7 @@ const BOT_NAMES = ['Viper', 'Ghost', 'Juno', 'Koda', 'Rune', 'Sable', 'Onyx', 'E
 // Map registry (server/maps.js): per-map data + precomputed collision
 // AABBs (center+size boxes) + welcome payload. Legacy MAP export is
 // factory9; WELCOME_MAP kept as the factory9 welcome for the boot log.
-const MAP_KEYS = ['factory9', 'courtyard', 'pit', 'fourcorners', 'switchyard'];
+const MAP_KEYS = ['factory9', 'courtyard', 'pit', 'fourcorners', 'switchyard', 'skyline'];
 const MAPS_REG = {};
 for (const key of MAP_KEYS) {
   const m = MAP[key];
@@ -150,6 +150,7 @@ function resolveMapKey(raw) {
   if (s === 'pit' || s === 'thepit' || s === 'arena') return 'pit';
   if (s === 'fourcorners' || s === 'fourcorner' || s === 'corners') return 'fourcorners';
   if (s === 'switchyard' || s === 'switch' || s === 'yard') return 'switchyard';
+  if (s === 'skyline' || s === 'sky') return 'skyline';
   return 'factory9'; // 'factory9', 'factory', unknown -> factory9
 }
 
