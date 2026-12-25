@@ -210,7 +210,7 @@ window.addEventListener('error', (e) => { errors.push(String(e.message || e.type
 const G = {
   state: 'lobby', // lobby | playing
   time: 0, mapIdx: clamp(parseInt(params.get('map') || '0', 10) || 0, 0, MAPS.length - 1),
-  selMode: (/^(ctf|capture)$/i.test(params.get('mode') || '') ? 4 : /^(hardpoint|hp)$/i.test(params.get('mode') || '') ? 3 : /^(domination|dom)$/i.test(params.get('mode') || '') ? 2 : /^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0), myTeam: -1, dom: null, hp: null, ctf: null,
+  selMode: (/^(gungame|gun)$/i.test(params.get('mode') || '') ? 5 : /^(ctf|capture)$/i.test(params.get('mode') || '') ? 4 : /^(hardpoint|hp)$/i.test(params.get('mode') || '') ? 3 : /^(domination|dom)$/i.test(params.get('mode') || '') ? 2 : /^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0), myTeam: -1, dom: null, hp: null, ctf: null, gun: null,
   map: null, player: makeEntity('me', 'Player', false), bots: [], remotes: new Map(),
   netMode: false, netStaleSince: 0, demo: params.has('auto') || params.has('autostart') || params.has('demo'),
   locked: false, started: false, fpsOn: params.has('fps'), scoreboardOn: false,
@@ -235,7 +235,8 @@ let netConnectedOnce = false;
 // Map slug sent on join, by lobby index: MAPS[0]=Factory 9, [1]=Courtyard, [2]=The Pit, [3]=Four Corners, [4]=Switchyard.
 const MAP_SLUGS = ['factory9', 'courtyard', 'pit', 'fourcorners', 'switchyard'];
 function mapSlugForIdx(i) { return MAP_SLUGS[clamp(i, 0, MAPS.length - 1)] || 'factory9'; }
-const MODES = [{ key: 'ffa', name: 'FREE FOR ALL' }, { key: 'teams', name: 'TEAMS' }, { key: 'domination', name: 'DOMINATION' }, { key: 'hardpoint', name: 'HARDPOINT' }, { key: 'ctf', name: 'CAPTURE THE FLAG' }];
+const MODES = [{ key: 'ffa', name: 'FREE FOR ALL' }, { key: 'teams', name: 'TEAMS' }, { key: 'domination', name: 'DOMINATION' }, { key: 'hardpoint', name: 'HARDPOINT' }, { key: 'ctf', name: 'CAPTURE THE FLAG' }, { key: 'gungame', name: 'GUN GAME' }];
+const GUN_LADDER = [1, 0, 2, 3]; // numeric weapon ids: SMG, Rifle, Shotgun, Sniper
 function modeKeyForIdx(i) { return MODES[clamp(i | 0, 0, MODES.length - 1)].key; }
 function normMapName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
 // Welcome/legacy/server map names or slugs -> local MAPS index, or -1.
@@ -301,9 +302,11 @@ function handleState(m) {
   if ('dom' in m) G.dom = (m.dom && typeof m.dom === 'object') ? m.dom : null; else if (net.dom) G.dom = net.dom;
   if ('hp' in m) G.hp = (m.hp && typeof m.hp === 'object') ? m.hp : null; else if (net.hp) G.hp = net.hp;
   if ('ctf' in m) G.ctf = (m.ctf && typeof m.ctf === 'object') ? m.ctf : null; else if (net.ctf) G.ctf = net.ctf;
+  if ('gun' in m) G.gun = (m.gun && typeof m.gun === 'object') ? m.gun : null; else if (net.gun) G.gun = net.gun;
   try { renderDomHud(); } catch (e) {}
   try { renderHpHud(); } catch (e) {}
   try { renderCtfHud(); } catch (e) {}
+  try { renderGunHud(); } catch (e) {}
   // own player reconciliation: snap x/y/z/yaw from server
   const me = net.ownFromState(m);
   const pl = G.player;
@@ -319,7 +322,7 @@ function handleState(m) {
         if (G.pendingWpn >= 0 && G.time - G.pendingWpnAt > 2) G.pendingWpn = -1; // unanswered local switch expires
         if (me.wpn === pl.wpn) {
           G.pendingWpn = -1; // server echoed our switch: keep local ammo
-        } else if (G.pendingWpn === pl.wpn) {
+        } else if (G.pendingWpn === pl.wpn && modeKeyForIdx(G.selMode) !== 'gungame') { // gungame: server ladder is authority, never hold a local switch against it
           // local 1-4 switch awaiting server echo: hold it, do not fight the per-state overwrite
         } else {
           // server-authoritative weapon change: adopt it AND its magazine (never carry rifle ammo onto a shotgun)
@@ -394,6 +397,16 @@ function handleState(m) {
       const wTeam = (ev.winner === 0 || ev.winner === 1) ? ev.winner : (ev.team === 0 || ev.team === 1) ? ev.team : 1;
       const sc = Array.isArray(ev.scores) ? ev.scores : [0, 0];
       centerMsg(wTeam === G.myTeam ? 'VICTORY' : 'DEFEAT', 'RED ' + Math.floor(sc[0] || 0) + ' - ' + Math.floor(sc[1] || 0) + ' BLUE', 4500);
+    } else if (ev.k === 'gun_advance') {
+      const wn = WEAPONS[(ev.wpn | 0)] ? WEAPONS[ev.wpn | 0].short.toUpperCase() : '';
+      if (byId === net.myId) centerMsg('RANK UP! ' + wn, 'GUN GAME', 1600);
+      else { const nn = nameOfId(byId); if (nn) centerMsg(nn + ' RANKED UP', 'GUN GAME', 1600); }
+    } else if (ev.k === 'gun_demote') {
+      const wn = WEAPONS[(ev.wpn | 0)] ? WEAPONS[ev.wpn | 0].short.toUpperCase() : '';
+      if (victimId === net.myId || ev.id === net.myId) centerMsg('DEMOTED TO ' + wn, 'GUN GAME', 1600);
+    } else if (ev.k === 'gun_win') {
+      if (ev.winner === net.myId) centerMsg('VICTORY!', 'GUN GAME', 4500);
+      else { const nn = nameOfId(ev.winner); centerMsg((nn ? nn + ' WINS' : 'VICTORY'), 'GUN GAME', 4500); }
     }
   }
 }
@@ -911,7 +924,7 @@ function clearFx() {
 
 // ---------------- lobby ----------------
 G.selMap = G.mapIdx; G.selWeapon = clamp(parseInt(params.get('weapon') || '0', 10) || 0, 0, 3);
-G.selMode = (/^(ctf|capture)$/i.test(params.get('mode') || '') ? 4 : /^(hardpoint|hp)$/i.test(params.get('mode') || '') ? 3 : /^(domination|dom)$/i.test(params.get('mode') || '') ? 2 : /^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0);
+G.selMode = (/^(gungame|gun)$/i.test(params.get('mode') || '') ? 5 : /^(ctf|capture)$/i.test(params.get('mode') || '') ? 4 : /^(hardpoint|hp)$/i.test(params.get('mode') || '') ? 3 : /^(domination|dom)$/i.test(params.get('mode') || '') ? 2 : /^(teams|team|tdm)$/i.test(params.get('mode') || '') ? 1 : 0);
 function buildLobby() {
   const mapWrap = $('mapcards'); mapWrap.innerHTML = '';
   const arts = [
@@ -939,7 +952,7 @@ function buildLobby() {
     MODES.forEach((m, i) => {
       const btn = document.createElement('button');
       btn.className = 'selcard' + (i === G.selMode ? ' on' : '');
-      btn.innerHTML = `<h4>${m.name}</h4><p>${['Everyone for themselves. Four weapons, zero allies.', 'Red vs Blue with bots filling every lobby. Friendly fire off.', 'Hold A, B and C. 1 pt/sec per zone, first to 100.', 'Hold the active zone. It rotates every 45s, first to 100.', 'Carry the enemy flag home to score. First to 3 captures wins.'][i]}</p>`;
+      btn.innerHTML = `<h4>${m.name}</h4><p>${['Everyone for themselves. Four weapons, zero allies.', 'Red vs Blue with bots filling every lobby. Friendly fire off.', 'Hold A, B and C. 1 pt/sec per zone, first to 100.', 'Hold the active zone. It rotates every 45s, first to 100.', 'Carry the enemy flag home to score. First to 3 captures wins.', 'Kill to climb SMG to Sniper. Death demotes you. Final-stage kill wins.'][i]}</p>`;
       btn.addEventListener('click', () => {
         G.selMode = i;
         [...modeWrap.children].forEach((c, j) => c.classList.toggle('on', j === i));
@@ -1010,7 +1023,7 @@ const hud = {
   speedline: $('speedline'), crosshair: $('crosshair'), hitmarker: $('hitmarker'), damagedir: $('damagedir'),
   dmgflash: $('dmgflash'), vignette: $('vignette'), adsfade: $('adsfade'), scopefx: $('scopefx'), speedfx: $('speedfx'), deathfx: $('deathfx'),
   centerMsg: $('center-msg'), scoreboard: $('scoreboard'), scorebody: $('scorebody'), fpscounter: $('fpscounter'),
-  hudmode: $('hudmode'), domhud: $('domhud'), hphud: $('hphud'), ctfhud: $('ctfhud'), modebadge: $('modebadge'), modebadgeText: $('modebadge-text'), killfeed: $('killfeed'),
+  hudmode: $('hudmode'), domhud: $('domhud'), hphud: $('hphud'), ctfhud: $('ctfhud'), gunghud: $('gunghud'), modebadge: $('modebadge'), modebadgeText: $('modebadge-text'), killfeed: $('killfeed'),
 };
 let hudCache = { hp: -1, ammo: -1, wpn: -1 };
 let hitmarkUntil = 0, dmgDirUntil = 0, dmgFlashA = 0;
@@ -1103,6 +1116,20 @@ function renderCtfHud() {
   if (d.winner === 0 || d.winner === 1) extra += '<span class="dz dz-win">' + (d.winner === G.myTeam ? 'VICTORY' : (d.winner === 0 ? 'RED' : 'BLUE') + ' WINS') + '</span>';
   hud.ctfhud.innerHTML = '<span class="dz-score red">' + Math.floor(sc[0] || 0) + '</span>' + chips + '<span class="dz-score blue">' + Math.floor(sc[1] || 0) + '</span>' + extra + '<span class="dz-goal">FIRST TO 3</span>';
 }
+function renderGunHud() {
+  if (!hud.gunghud) return;
+  const d = G.gun;
+  const show = !!(d && modeKeyForIdx(G.selMode) === 'gungame');
+  hud.gunghud.classList.toggle('hidden', !show);
+  if (!show) return;
+  const names = ['SMG', 'RIFLE', 'SHOTGUN', 'SNIPER'];
+  const ladder = Array.isArray(d.ladder) && d.ladder.length ? d.ladder : GUN_LADDER;
+  const myStage = ladder.indexOf(G.player.wpn);
+  const chips = ladder.map((w, i) => '<span class="dz' + (i === myStage ? ' gz-on' : '') + '">' + names[i] + '</span>').join('');
+  let extra = '';
+  if (d.winner !== null && d.winner !== undefined && d.winner >= 0) extra = '<span class="dz dz-win">' + (d.winner === net.myId ? 'VICTORY!' : (esc(nameOfId(d.winner) || 'PLAYER') + ' WINS')) + '</span>';
+  hud.gunghud.innerHTML = '<span class="dz-score">GUN GAME</span>' + chips + extra;
+}
 function updateModeBadge() {
   const activeMapName = (G.map && G.map.name) || (MAPS[G.mapIdx] && MAPS[G.mapIdx].name) || '';
   if (activeMapName) $('maptag').textContent = activeMapName.toUpperCase();
@@ -1110,7 +1137,7 @@ function updateModeBadge() {
   const connecting = net.open && !st.live;
   const mk = modeKeyForIdx(G.selMode);
   const teamSuffix = G.myTeam === 0 ? ' · RED' : G.myTeam === 1 ? ' · BLUE' : '';
-  const modeName = mk === 'ctf' ? ('CTF' + teamSuffix) : mk === 'hardpoint' ? ('HARDPOINT' + teamSuffix) : mk === 'domination' ? ('DOMINATION' + teamSuffix) : mk === 'teams' ? ('TEAMS' + teamSuffix) : 'FREE FOR ALL';
+  const modeName = mk === 'gungame' ? 'GUN GAME' : mk === 'ctf' ? ('CTF' + teamSuffix) : mk === 'hardpoint' ? ('HARDPOINT' + teamSuffix) : mk === 'domination' ? ('DOMINATION' + teamSuffix) : mk === 'teams' ? ('TEAMS' + teamSuffix) : 'FREE FOR ALL';
   let text, live = false;
   if (st.live) { live = true; text = `LIVE MULTIPLAYER — ${st.players} PLAYER${st.players === 1 ? '' : 'S'}${activeMapName ? ' · ' + activeMapName.toUpperCase() : ''} · ${modeName}${st.pingMs !== null ? ' · ' + st.pingMs + 'ms' : ''}`; }
   else if (connecting) text = 'CONNECTING… (BOTS UNTIL SERVER STATE)';
