@@ -1,4 +1,4 @@
-// Four box-layout maps built fresh from my own design. Boxes are authored
+// Five box-layout maps built fresh from my own design. Boxes are authored
 // as {x,z center, baseY(bottom), sx,sy,sz, tile, tint} and converted to the
 // renderer's center-based boxes. Colliders are the same AABBs.
 
@@ -190,7 +190,56 @@ function fourcorners() {
   };
 }
 
-export const MAPS = [factory(), courtyard(), arena(), fourcorners()];
+function switchyard() {
+  const L = [];
+  B(L, 0, -1, 0, 84, 1, 84, T.DARK);                           // floor slab
+  wall(L, 0, -39, 84, 4.5, 'x', T.METAL); wall(L, 0, 39, 84, 4.5, 'x', T.METAL);
+  wall(L, -39, 0, 84, 4.5, 'z', T.METAL); wall(L, 39, 0, 84, 4.5, 'z', T.METAL);
+  B(L, 0, 4.5, -39, 84, 0.5, 1.4, T.TRIM); B(L, 0, 4.5, 39, 84, 0.5, 1.4, T.TRIM);
+  B(L, -39, 4.5, 0, 1.4, 0.5, 84, T.TRIM); B(L, 39, 4.5, 0, 1.4, 0.5, 84, T.TRIM);
+  // corner bastions with crate steps and low outer walls
+  [[-21,-21],[21,-21],[-21,21],[21,21]].forEach(p => {
+    B(L, p[0], 0, p[1], 7, 1.2, 7, T.PANEL);
+    stack(L, p[0] > 0 ? 25.2 : -25.2, p[1], 2, 1.2, T.WOOD);
+    B(L, p[0], 0, p[1] > 0 ? 25.4 : -25.4, 6, 1.1, 0.6, T.CONCRETE);
+  });
+  // freight rows: paired containers with a crate step between them
+  [[21,-7],[21,7],[-21,-7],[-21,7]].forEach(p => {
+    B(L, p[0], 0, p[1] - 2.4, 8, 1.2, 2.6, T.RUST);
+    B(L, p[0], 0, p[1] + 2.4, 8, 1.2, 2.6, T.PANEL);
+    stack(L, p[0], p[1], 2, 1.2, T.WOOD);
+  });
+  [[-7,21],[7,21],[-7,-21],[7,-21]].forEach(p => {
+    B(L, p[0] - 2.4, 0, p[1], 2.6, 1.2, 8, T.METAL);
+    B(L, p[0] + 2.4, 0, p[1], 2.6, 1.2, 8, T.RUST);
+    stack(L, p[0] > 0 ? 6.7 : -6.7, p[1], 2, 1.2, T.METAL);
+  });
+  // inner blocks: crossed container pairs with low wall cover
+  [[-7,-7],[7,-7],[-7,7],[7,7]].forEach(p => {
+    const sx = p[0] > 0 ? 1 : -1, sz = p[1] > 0 ? 1 : -1;
+    B(L, p[0] - sx * 1, 0, p[1] - sz * 1.8, 6, 1.2, 2.6, T.PANEL);
+    B(L, p[0] + sx * 3.7, 0, p[1] + sz * 1.8, 2.6, 1.2, 6, T.RUST);
+    stack(L, p[0] - sx * 3.4, p[1] + sz * 3.4, 2, 1.2, T.WOOD);
+    B(L, p[0] - sx * 2, 0, p[1] + sz * 4.4, 5, 1.1, 0.6, T.CONCRETE);
+  });
+  // overhead switch gantries across the centre lanes
+  B(L, 0, 2.4, -7, 11.6, 0.4, 2.4, T.METAL); B(L, 0, 2.4, 7, 11.6, 0.4, 2.4, T.METAL);
+  B(L, -7, 2.4, 0, 2.4, 0.4, 11.6, T.METAL); B(L, 7, 2.4, 0, 2.4, 0.4, 11.6, T.METAL);
+  // centre switch stands
+  [[-1.5,-1.5],[1.5,-1.5],[-1.5,1.5],[1.5,1.5]].forEach(p => crate(L, p[0], p[1], 0, 1.2, T.METAL));
+  // outer apron: low walls and single crates inside the perimeter
+  [[-20,-34],[20,-34],[-20,34],[20,34]].forEach(p => B(L, p[0], 0, p[1], 6, 1.1, 0.6, T.CONCRETE));
+  [[-34,-20],[34,-20],[-34,20],[34,20]].forEach(p => B(L, p[0], 0, p[1], 0.6, 1.1, 6, T.CONCRETE));
+  [[-27,-34],[27,-34],[-27,34],[27,34]].forEach(p => crate(L, p[0], p[1], 0, 1.2, T.WOOD));
+  return {
+    name: 'Switchyard', boxes: L, bounds: { minX: -38, maxX: 38, minZ: -38, maxZ: 38 },
+    sky: { top: [0.18,0.28,0.48], horizon: [0.85,0.62,0.42], ground: [0.33,0.30,0.27], fog: [0.78,0.66,0.55], fogNear: 46, fogFar: 145, sunDir: [0.6,0.55,-0.35], sunColor: [1.12,0.92,0.7], radius: 60 },
+    spawns: [[-32,-32],[32,-32],[-32,32],[32,32],[0,-32],[0,32],[-32,0],[32,0]].map(p => ({ x: p[0], y: 0, z: p[1], yaw: Math.atan2(p[0], p[1]) })),
+    waypoints: [[-28, -28], [-14, -28], [0, -28], [14, -28], [28, -28], [28, -14], [14, -14], [0, -14], [0, 0], [14, 0], [22.8, 0], [28, 0], [28, 14], [14, 14], [14, 28], [0, 28], [0, 14], [-14, 14], [-14, 28], [-28, 28], [-28, 14], [-28, 0], [-22.8, 0], [-14, 0], [-14, -14], [-28, -14]].map(p => [p[0], 0, p[1]]),
+  };
+}
+
+export const MAPS = [factory(), courtyard(), arena(), fourcorners(), switchyard()];
 
 // ---- collision helpers over AABBs {minX..maxZ} precomputed per map ----
 export function prepareMap(map) {
