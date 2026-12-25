@@ -232,8 +232,8 @@ const net = new NetClient(serverUrl, {
 });
 let netConnectedOnce = false;
 
-// Map slug sent on join, by lobby index: MAPS[0]=Factory 9, [1]=Courtyard, [2]=The Pit, [3]=Four Corners.
-const MAP_SLUGS = ['factory9', 'courtyard', 'pit', 'fourcorners'];
+// Map slug sent on join, by lobby index: MAPS[0]=Factory 9, [1]=Courtyard, [2]=The Pit, [3]=Four Corners, [4]=Switchyard.
+const MAP_SLUGS = ['factory9', 'courtyard', 'pit', 'fourcorners', 'switchyard'];
 function mapSlugForIdx(i) { return MAP_SLUGS[clamp(i, 0, MAPS.length - 1)] || 'factory9'; }
 const MODES = [{ key: 'ffa', name: 'FREE FOR ALL' }, { key: 'teams', name: 'TEAMS' }, { key: 'domination', name: 'DOMINATION' }, { key: 'hardpoint', name: 'HARDPOINT' }, { key: 'ctf', name: 'CAPTURE THE FLAG' }];
 function modeKeyForIdx(i) { return MODES[clamp(i | 0, 0, MODES.length - 1)].key; }
@@ -242,7 +242,7 @@ function normMapName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9
 function matchMapIdx(nameOrSlug) {
   const n = normMapName(nameOrSlug);
   if (!n) return -1;
-  const alias = { factory9: 0, factory: 0, courtyard: 1, pit: 2, thepit: 2, arena: 2, fourcorners: 3, fourcorner: 3, corners: 3 };
+  const alias = { factory9: 0, factory: 0, courtyard: 1, pit: 2, thepit: 2, arena: 2, fourcorners: 3, fourcorner: 3, corners: 3, switchyard: 4 };
   if (n in alias) return alias[n];
   const exact = MAPS.findIndex(mp => normMapName(mp.name) === n);
   if (exact >= 0) return exact;
@@ -258,7 +258,7 @@ function adoptServerMap(wm) {
   let minX = 1e9, maxX = -1e9, minZ = 1e9, maxZ = -1e9;
   for (const b of boxes) { minX = Math.min(minX, b.x - b.sx / 2); maxX = Math.max(maxX, b.x + b.sx / 2); minZ = Math.min(minZ, b.z - b.sz / 2); maxZ = Math.max(maxZ, b.z + b.sz / 2); }
   // Match the server map to a local MAPS entry by normalized name first, then by
-  // unique box count (93/78/110/88). The matched entry supplies sky/waypoints/name;
+  // unique box count (93/78/110/88/97). The matched entry supplies sky/waypoints/name;
   // the server boxes above remain the rendered geometry/collision.
   let mapIdx = matchMapIdx(wm.name);
   if (mapIdx < 0) {
@@ -919,11 +919,12 @@ function buildLobby() {
     'linear-gradient(135deg,#8a6a4a,#c8ad7d 50%,#7d5c3c),repeating-linear-gradient(0deg,transparent 0 12px,rgba(0,0,0,.18) 12px 13px)',
     'linear-gradient(135deg,#2b2118,#7a4a30 50%,#241a14),repeating-linear-gradient(90deg,transparent 0 18px,rgba(255,180,100,.12) 18px 19px)',
     'linear-gradient(135deg,#123a3f,#1d6a63 50%,#0d2b33),repeating-linear-gradient(90deg,transparent 0 14px,rgba(0,0,0,.25) 14px 15px)',
+    'linear-gradient(135deg,#3a2c1c,#8a6a3d 50%,#2c2114),repeating-linear-gradient(0deg,transparent 0 10px,rgba(0,0,0,.3) 10px 11px)',
   ];
   MAPS.forEach((m, i) => {
     const btn = document.createElement('button');
     btn.className = 'selcard' + (i === G.selMap ? ' on' : '');
-    btn.innerHTML = `<div class="mapart" style="background:${arts[i]}"></div><h4>${m.name}</h4><p>${['Industrial lanes, catwalks and a central silo yard. Slide under the crane.','Sun-baked plaza with arches, towers and fountain cover.','A pit of pillars and rings at sunset. Pure aim, no hiding.','Cross lanes and corner forts. Hold the centre, watch the flanks.'][i]}</p>`;
+    btn.innerHTML = `<div class="mapart" style="background:${arts[i]}"></div><h4>${m.name}</h4><p>${['Industrial lanes, catwalks and a central silo yard. Slide under the crane.','Sun-baked plaza with arches, towers and fountain cover.','A pit of pillars and rings at sunset. Pure aim, no hiding.','Cross lanes and corner forts. Hold the centre, watch the flanks.','Freight rows and switch gantries over clear lanes. Centre cross holds the fight.'][i]}</p>`;
     btn.addEventListener('click', () => {
       G.selMap = i; G.mapIdx = i;
       [...mapWrap.children].forEach((c, j) => c.classList.toggle('on', j === i));
