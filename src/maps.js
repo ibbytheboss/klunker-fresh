@@ -1,4 +1,4 @@
-// Five box-layout maps built fresh from my own design. Boxes are authored
+// Six box-layout maps built fresh from my own design. Boxes are authored
 // as {x,z center, baseY(bottom), sx,sy,sz, tile, tint} and converted to the
 // renderer's center-based boxes. Colliders are the same AABBs.
 
@@ -239,7 +239,63 @@ function switchyard() {
   };
 }
 
-export const MAPS = [factory(), courtyard(), arena(), fourcorners(), switchyard()];
+function skyline() {
+  const L = [];
+  B(L, 0, -1, 0, 80, 1, 80, T.DARK);                            // roof court slab
+  wall(L, 0, -37, 80, 4, 'x', T.PANEL); wall(L, 0, 37, 80, 4, 'x', T.PANEL);
+  wall(L, -37, 0, 80, 4, 'z', T.PANEL); wall(L, 37, 0, 80, 4, 'z', T.PANEL);
+  B(L, 0, 4, -37, 80, 0.5, 1.4, T.TRIM); B(L, 0, 4, 37, 80, 0.5, 1.4, T.TRIM);
+  B(L, -37, 4, 0, 1.4, 0.5, 80, T.TRIM); B(L, 37, 4, 0, 1.4, 0.5, 80, T.TRIM);
+  // central helipad deck with low lip (top 1.0, below graph ray height)
+  B(L, 0, 0, 0, 8, 0.8, 8, T.CHECKER);
+  B(L, 0, 0.8, -3.6, 6.4, 0.2, 0.8, T.TRIM); B(L, 0, 0.8, 3.6, 6.4, 0.2, 0.8, T.TRIM);
+  B(L, -3.6, 0.8, 0, 0.8, 0.2, 8, T.TRIM); B(L, 3.6, 0.8, 0, 0.8, 0.2, 8, T.TRIM);
+  // corner roof pads (jumpable 1.2 tops) with an AC crate on the outer edge
+  [[-21,-21],[21,-21],[-21,21],[21,21]].forEach(p => {
+    B(L, p[0], 0, p[1], 8, 1.2, 8, T.ROOF);
+    crate(L, p[0], p[1] > 0 ? 24 : -24, 1.2, 1.2, T.METAL);
+  });
+  // corner water towers (tall unrouted decoration behind the corner spawns)
+  [[-34,-34],[34,-34],[-34,34],[34,34]].forEach(p => {
+    B(L, p[0], 0, p[1], 3, 3.6, 3, T.RUST);
+    B(L, p[0], 3.6, p[1], 3.8, 0.4, 3.8, T.TRIM);
+  });
+  // overhead bridge slabs linking the north/south/east/west roof sections
+  B(L, 0, 3.6, -21, 18, 0.4, 2.4, T.METAL); B(L, 0, 3.6, 21, 18, 0.4, 2.4, T.METAL);
+  B(L, -26, 2.4, 0, 2.4, 0.4, 18, T.METAL); B(L, 26, 2.4, 0, 2.4, 0.4, 18, T.METAL);
+  // AC units: paired low units with a crate stack between (jumpable 1.2 tops)
+  [[21,-10],[21,10],[-21,-10],[-21,10]].forEach(p => {
+    B(L, p[0], 0, p[1] - 2.4, 8, 1.2, 2.6, T.RUST);
+    B(L, p[0], 0, p[1] + 2.4, 8, 1.2, 2.6, T.PANEL);
+    stack(L, p[0], p[1], 2, 1.2, T.WOOD);
+  });
+  [[-10,21],[10,21],[-10,-21],[10,-21]].forEach(p => {
+    B(L, p[0] - 2.4, 0, p[1], 2.6, 1.2, 8, T.METAL);
+    B(L, p[0] + 2.4, 0, p[1], 2.6, 1.2, 8, T.RUST);
+    stack(L, p[0], p[1], 2, 1.2, T.METAL);
+  });
+  // inner blocks: crossed AC pairs with a crate stack and low wall cover
+  [[-8,-8],[8,-8],[-8,8],[8,8]].forEach(p => {
+    const sx = p[0] > 0 ? 1 : -1, sz = p[1] > 0 ? 1 : -1;
+    B(L, p[0] - sx * 1, 0, p[1] - sz * 1.8, 6, 1.2, 2.6, T.PANEL);
+    B(L, p[0] + sx * 3.7, 0, p[1] + sz * 1.8, 2.6, 1.2, 6, T.RUST);
+    crate(L, p[0] - sx * 3.4, p[1] + sz * 3.4, 0, 1.2, T.WOOD);
+    B(L, p[0] - sx * 2, 0, p[1] + sz * 4.4, 5, 1.1, 0.6, T.CONCRETE);
+  });
+  // parapet apron: low walls, singles and benches inside the perimeter
+  [[-19,-33],[19,-33],[-19,33],[19,33]].forEach(p => B(L, p[0], 0, p[1], 6, 1.1, 0.6, T.CONCRETE));
+  [[-33,-19],[-33,19],[33,-19],[33,19]].forEach(p => B(L, p[0], 0, p[1], 0.6, 1.1, 6, T.CONCRETE));
+  [[-27,-33],[27,-33],[-27,33],[27,33]].forEach(p => crate(L, p[0], p[1], 0, 1.2, T.WOOD));
+  [[-14,-33],[14,-33],[-14,33],[14,33]].forEach(p => B(L, p[0], 0, p[1], 4, 0.5, 1.2, T.WOOD));
+  return {
+    name: 'Skyline', boxes: L, bounds: { minX: -36, maxX: 36, minZ: -36, maxZ: 36 },
+    sky: { top: [0.14,0.30,0.52], horizon: [0.82,0.66,0.50], ground: [0.34,0.32,0.30], fog: [0.76,0.68,0.60], fogNear: 44, fogFar: 140, sunDir: [-0.55,0.7,0.4], sunColor: [1.12,0.96,0.74], radius: 58 },
+    spawns: [[-30,-30],[30,-30],[-30,30],[30,30],[0,-30],[0,30],[-30,0],[30,0]].map(p => ({ x: p[0], y: 0, z: p[1], yaw: Math.atan2(p[0], p[1]) })),
+        waypoints: [[-28, 0, -28], [-14, 0, -28], [0, 0, -28], [14, 0, -28], [28, 0, -28], [28, 0, -14], [14, 0, -14], [0, 0, -14], [0, 0.8, 0], [14, 0, 0], [21.6, 0, 0], [28, 0, 0], [28, 0, 14], [14, 0, 14], [14, 0, 28], [0, 0, 28], [0, 0, 14], [-14, 0, 14], [-14, 0, 28], [-28, 0, 28], [-28, 0, 14], [-28, 0, 0], [-21.6, 0, 0], [-14, 0, 0], [-14, 0, -14], [-28, 0, -14]],
+  };
+}
+
+export const MAPS = [factory(), courtyard(), arena(), fourcorners(), switchyard(), skyline()];
 
 // ---- collision helpers over AABBs {minX..maxZ} precomputed per map ----
 export function prepareMap(map) {
